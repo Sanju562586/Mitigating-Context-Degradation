@@ -10,7 +10,11 @@ from typing import Any
 
 import numpy as np
 
-from src.cache import LruTtlCache
+from src.cache import (
+    LruTtlCache,
+    default_cache_max_size,
+    default_cache_ttl_seconds,
+)
 from src.indexing.manager import IndexManager, default_index_manager
 from src.query_processing.models import ConversationTurn, QueryIntent
 from src.query_processing.pipeline import QueryProcessor, default_query_processor
@@ -51,12 +55,47 @@ class HybridRetriever:
         self._custom_rrf_engine = rrf_engine
 
         self.result_cache: LruTtlCache[str, RetrievalResponse] = LruTtlCache(
-            max_size=2048, ttl_seconds=90
+            max_size=default_cache_max_size(),
+            ttl_seconds=default_cache_ttl_seconds(),
         )
         # Bounded semantic query cache for near-instant paraphrased query hits (cos sim >= 0.96)
         self._semantic_cache: list[dict[str, Any]] = []
+        self._semantic_hits = 0
         # Reusable thread pool for parallel dense and sparse retrieval
         self._executor = concurrent.futures.ThreadPoolExecutor(max_workers=4)
+        self.index_manager.register_invalidation_callback(self.invalidate_cache)
+
+    def invalidate_cache(self) -> None:
+        """Invalidate retrieval and query-embedding caches when documents change."""
+        self.result_cache.invalidate()
+        self._semantic_cache.clear()
+        try:
+            self.index_manager.embedding_engine.invalidate_cache()
+        except Exception:
+            pass
+
+    def cache_stats(self) -> dict[str, Any]:
+        """Return unified cache telemetry for query embeddings and retrieval results."""
+        ret_stats = self.result_cache.stats()
+        emb_stats = self.index_manager.embedding_engine.query_cache.stats()
+        total_hits = int(ret_stats["hits"]) + self._semantic_hits + int(emb_stats["hits"])
+        total_misses = int(ret_stats["misses"]) + int(emb_stats["misses"])
+        total_reqs = total_hits + total_misses
+        return {
+            "retrieval_cache": {
+                **ret_stats,
+                "semantic_hits": self._semantic_hits,
+                "semantic_entries": len(self._semantic_cache),
+            },
+            "embedding_cache": emb_stats,
+            "combined": {
+                "hits": total_hits,
+                "misses": total_misses,
+                "hit_rate": round(total_hits / total_reqs, 4) if total_reqs > 0 else 0.0,
+                "invalidations": int(ret_stats["invalidations"]) + int(emb_stats["invalidations"]),
+                "index_revision": self.index_manager.revision,
+            },
+        }
 
     @property
     def dense_retriever(self) -> DenseRetriever:
@@ -112,6 +151,7 @@ class HybridRetriever:
         dense_weight: float | None = None,
         sparse_weight: float | None = None,
         enable_hyde: bool = False,
+        use_cache: bool = True,
     ) -> RetrievalResponse:
         """Execute complete hybrid retrieval with pre-flight query processing and RRF fusion.
 
@@ -160,19 +200,23 @@ class HybridRetriever:
             "index_revision": self.index_manager.revision,
         }
         cache_key = json.dumps(cache_payload, sort_keys=True, default=str)
-        cached_response = self.result_cache.get(cache_key)
-        if cached_response is not None:
-            cached_response = cached_response.model_copy(deep=True)
-            cached_response.execution_time_ms = round(
-                (time.perf_counter() - start_time) * 1000, 2
-            )
-            return cached_response
+        if use_cache:
+            cached_response = self.result_cache.get(cache_key)
+            if cached_response is not None:
+                cached_response = cached_response.model_copy(deep=True)
+                cached_response.cache_hit = True
+                cached_response.execution_time_ms = round(
+                    (time.perf_counter() - start_time) * 1000, 2
+                )
+                return cached_response
 
         # Fast Semantic Query Cache Check for single-turn standalone queries (similarity >= 0.96)
         query_vec: np.ndarray | None = None
-        if not conversation_history and self._semantic_cache:
+        if use_cache and not conversation_history and self._semantic_cache:
             try:
-                query_vec = self.dense_retriever.embedding_engine.embed_query(query)
+                query_vec = self.dense_retriever.embedding_engine.embed_query(
+                    query, use_cache=use_cache
+                )
                 norm_q = np.linalg.norm(query_vec)
                 if norm_q > 0:
                     for entry in reversed(self._semantic_cache):
@@ -185,7 +229,9 @@ class HybridRetriever:
                         ):
                             sim = float(np.dot(query_vec, entry["vec"]))
                             if sim >= 0.96:
+                                self._semantic_hits += 1
                                 hit = entry["response"].model_copy(deep=True)
+                                hit.cache_hit = True
                                 if len(hit.candidates) > top_k_fused:
                                     hit.candidates = hit.candidates[:top_k_fused]
                                     hit.total_candidates = len(hit.candidates)
@@ -247,13 +293,23 @@ class HybridRetriever:
                 base_vec = (
                     q_vec_for_dense
                     if q_vec_for_dense is not None
-                    else self.dense_retriever.embedding_engine.embed_query(dense_query)
+                    else self.dense_retriever.embedding_engine.embed_query(
+                        dense_query, use_cache=use_cache
+                    )
                 )
                 hyde_vec = self.dense_retriever.embedding_engine.embed_query(
-                    processed_query.hyde_passage
+                    processed_query.hyde_passage, use_cache=use_cache
                 )
                 blended = 0.65 * base_vec + 0.35 * hyde_vec
                 q_vec_for_dense = self.dense_retriever.embedding_engine.normalize_l2(blended)
+            except Exception:
+                pass
+        elif q_vec_for_dense is None and not use_cache:
+            # Pre-compute uncached query vector when caching is disabled
+            try:
+                q_vec_for_dense = self.dense_retriever.embedding_engine.embed_query(
+                    dense_query, use_cache=False
+                )
             except Exception:
                 pass
 
@@ -309,16 +365,19 @@ class HybridRetriever:
                 sparse_results = rel_sparse
 
         # Dynamic intent-aware RRF weights if not explicitly overridden
+        eff_rrf_k = rrf_k
         if dense_weight is None or sparse_weight is None:
             eff_dense_weight = 1.0
             eff_sparse_weight = 1.0
             if (
-                processed_query.intent in (QueryIntent.FACTUAL, QueryIntent.KEYWORD_LOOKUP)
-                or re.search(r"\b\d{4}\b|[A-Z0-9_-]{4,}", sparse_query)
+                processed_query.intent in (QueryIntent.FACTUAL, QueryIntent.KEYWORD_LOOKUP, QueryIntent.INFORMATIONAL)
+                or re.search(r"\b\d{4}\b|[A-Z0-9_-]{3,}|[\\$%^_]", sparse_query)
             ):
-                # Keyword / code / date factoids benefit from BM25 lexical precision
-                eff_sparse_weight = 1.2
-                eff_dense_weight = 0.8
+                # Technical symbols, acronyms, and specific keywords benefit from BM25 lexical precision
+                eff_sparse_weight = 2.5
+                eff_dense_weight = 0.5
+                if rrf_k == 60:
+                    eff_rrf_k = 20
             elif processed_query.intent in (QueryIntent.SUMMARY, QueryIntent.EXPLORATORY):
                 # Broad thematic questions benefit from dense semantic vector matching
                 eff_dense_weight = 1.2
@@ -335,7 +394,7 @@ class HybridRetriever:
             dense_results=dense_results,
             sparse_results=sparse_results,
             top_k=top_k_fused,
-            rrf_k=rrf_k,
+            rrf_k=eff_rrf_k,
             dense_weight=dense_weight,
             sparse_weight=sparse_weight,
             metadata_store=self.index_manager.metadata_store,
@@ -351,30 +410,34 @@ class HybridRetriever:
             dense_count=len(dense_results),
             sparse_count=len(sparse_results),
             execution_time_ms=round(elapsed_ms, 2),
+            cache_hit=False,
         )
-        self.result_cache.set(cache_key, response.model_copy(deep=True))
+        if use_cache:
+            self.result_cache.set(cache_key, response.model_copy(deep=True))
 
-        # Store in Semantic Query Cache (max 256 entries)
-        if not conversation_history:
-            try:
-                if query_vec is None:
-                    query_vec = self.dense_retriever.embedding_engine.embed_query(query)
-                if len(self._semantic_cache) >= 256:
-                    self._semantic_cache.pop(0)
-                self._semantic_cache.append(
-                    {
-                        "vec": query_vec,
-                        "query": query,
-                        "response": response.model_copy(deep=True),
-                        "revision": self.index_manager.revision,
-                        "filters": filters or {},
-                        "top_k_fused": top_k_fused,
-                        "dense_weight": dense_weight,
-                        "sparse_weight": sparse_weight,
-                    }
-                )
-            except Exception:
-                pass
+            # Store in Semantic Query Cache (max 256 entries)
+            if not conversation_history:
+                try:
+                    if query_vec is None:
+                        query_vec = self.dense_retriever.embedding_engine.embed_query(
+                            query, use_cache=True
+                        )
+                    if len(self._semantic_cache) >= 256:
+                        self._semantic_cache.pop(0)
+                    self._semantic_cache.append(
+                        {
+                            "vec": query_vec,
+                            "query": query,
+                            "response": response.model_copy(deep=True),
+                            "revision": self.index_manager.revision,
+                            "filters": filters or {},
+                            "top_k_fused": top_k_fused,
+                            "dense_weight": dense_weight,
+                            "sparse_weight": sparse_weight,
+                        }
+                    )
+                except Exception:
+                    pass
 
         return response
 
@@ -390,6 +453,7 @@ class HybridRetriever:
             rrf_k=request.rrf_k,
             dense_weight=request.dense_weight,
             sparse_weight=request.sparse_weight,
+            use_cache=request.use_cache,
         )
 
 

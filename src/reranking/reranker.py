@@ -94,6 +94,8 @@ class CrossEncoderReranker:
         score_margin: float | None = None,
         max_cross_encoder_candidates: int | None = None,
         adaptive_pruning: bool = False,
+        blend_with_initial: bool = False,
+        blend_alpha: float = 0.65,
     ) -> RankedContext:
         """Score, calibrate, and aggressively prune candidates into a high-precision RankedContext.
 
@@ -106,6 +108,8 @@ class CrossEncoderReranker:
             score_margin: Relative cutoff factor (keep candidates with score >= top_score * margin).
             max_cross_encoder_candidates: Max top RRF candidates to evaluate through cross-encoder.
             adaptive_pruning: Dynamically restrict evaluated pool to top 8-10 candidates if score separation is high.
+            blend_with_initial: Linearly interpolate cross-encoder confidence with initial retrieval consensus rank.
+            blend_alpha: Interpolation weight on cross-encoder score (default 0.65).
 
         Returns:
             RankedContext containing top-N high-precision chunks and pruning telemetry.
@@ -159,16 +163,25 @@ class CrossEncoderReranker:
         # 4. Calibrate scores into probabilities s in [0, 1]
         calibrated_scores = self.calibrate(raw_logits, method=normalization)
 
+        max_init = max((c.rrf_score for c in eval_candidates), default=1.0)
+        max_init = max_init if max_init > 0 else 1.0
+
         # 5. Associate scores with initial ranks
         scored_candidates = []
         for idx, candidate in enumerate(eval_candidates):
+            ce_s = float(calibrated_scores[idx])
+            final_score = ce_s
+            if blend_with_initial:
+                init_norm = candidate.rrf_score / max_init
+                final_score = blend_alpha * ce_s + (1.0 - blend_alpha) * init_norm
             scored_candidates.append(
                 {
                     "candidate": candidate,
                     "initial_rank": idx + 1,
                     "initial_score": candidate.rrf_score,
                     "raw_score": float(raw_logits[idx]),
-                    "rerank_score": float(calibrated_scores[idx]),
+                    "rerank_score": float(final_score),
+                    "ce_score": ce_s,
                 }
             )
 

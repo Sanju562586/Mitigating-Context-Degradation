@@ -43,9 +43,9 @@ class FilterExtractor:
     def __init__(self) -> None:
         self.year_pattern = re.compile(r"\b(19\d{2}|20\d{2})\b")
         # Build department regex pattern sorted by length descending so "human resources" matches before "hr"
-        sorted_depts = sorted(self.KNOWN_DEPARTMENTS.keys(), key=len, reverse=True)
+        self.sorted_depts = sorted(self.KNOWN_DEPARTMENTS.keys(), key=len, reverse=True)
         self.dept_pattern = re.compile(
-            r"\b(" + "|".join(re.escape(d) for d in sorted_depts) + r")\b",
+            r"\b(" + "|".join(re.escape(d) for d in self.sorted_depts) + r")\b",
             re.IGNORECASE,
         )
 
@@ -60,11 +60,19 @@ class FilterExtractor:
             filters["year"] = int(year_match.group(1))
 
         # 2. Extract Department
-        dept_match = self.dept_pattern.search(raw_q)
-        detected_dept = None
-        if dept_match:
-            matched_dept_str = dept_match.group(1).lower()
-            detected_dept = self.KNOWN_DEPARTMENTS[matched_dept_str]
+        dept_match = None
+        for d in self.sorted_depts:
+            if d == "it":
+                # Only match uppercase IT or explicit "IT department" / "information technology"
+                if re.search(r"\b(?:IT\s+department|IT|information\s+technology)\b", raw_q):
+                    dept_match = "it"
+                    break
+            elif re.search(r"\b" + re.escape(d) + r"\b", raw_q, re.IGNORECASE):
+                dept_match = self.KNOWN_DEPARTMENTS[d]
+                break
+
+        detected_dept = dept_match
+        if detected_dept:
             filters["department"] = detected_dept
 
         # 3. Clean search query

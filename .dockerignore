@@ -1,0 +1,12 @@
+.git
+.venv
+venv
+__pycache__
+.pytest_cache
+.ruff_cache
+frontend/node_modules
+frontend/.next
+data/open_ragbench
+results
+*.pyc
+.env

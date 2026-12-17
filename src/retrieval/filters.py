@@ -80,6 +80,8 @@ def matches_metadata_filters(record: dict[str, Any], filters: dict[str, Any] | N
                 or chunk_meta.get("file_type")
                 or record.get("file_type")
             )
+        elif norm_key == "owner_id":
+            val = val or "default_user"
 
         # Handle list/collection of target values (e.g. filters={"document_id": ["doc1", "doc2"]})
         if isinstance(target_val, (list, tuple, set)):

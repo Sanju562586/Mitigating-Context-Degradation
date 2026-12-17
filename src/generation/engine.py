@@ -676,6 +676,33 @@ class GeminiEngine(BaseInferenceEngine):
                             continue
 
 
+class OpenAIEngine(OpenAICompatibleEngine):
+    """Official OpenAI API adapter (ChatGPT / GPT-4o / GPT-4o-mini)."""
+
+    requires_api_key = True
+    context_window_tokens = 128_000
+
+    def __init__(
+        self,
+        api_key: str | None = None,
+        model_name: str | None = None,
+        base_url: str | None = None,
+    ) -> None:
+        super().__init__(
+            base_url=base_url or os.getenv("OPENAI_BASE_URL", "https://api.openai.com/v1"),
+            api_key=api_key if api_key is not None else os.getenv("OPENAI_API_KEY", ""),
+            model_name=model_name or os.getenv("OPENAI_MODEL_NAME", "gpt-4o-mini"),
+        )
+
+    @property
+    def model_name(self) -> str:
+        return f"openai/{self._model_name}"
+
+    @property
+    def name(self) -> str:
+        return "OpenAI"
+
+
 class GroqEngine(OpenAICompatibleEngine):
     """Groq adapter using its OpenAI-compatible chat-completions API."""
 
@@ -896,26 +923,89 @@ class EngineFactory:
     """Factory creating appropriate inference engine matching LLM Provider Layer."""
 
     @staticmethod
-    def create_engine(provider: str | None = None) -> BaseInferenceEngine:
-        selected = (provider or os.getenv("LLM_PROVIDER", "fallback")).lower()
+    def create_engine(
+        provider: str | None = None, model_name: str | None = None
+    ) -> BaseInferenceEngine:
+        selected = (provider or os.getenv("LLM_PROVIDER", "fallback")).lower().strip()
         if selected in ("gemini", "google"):
-            return GeminiEngine()
+            return GeminiEngine(model_name=model_name)
         if selected in ("groq",):
-            return GroqEngine()
+            return GroqEngine(model_name=model_name)
         if selected in ("openrouter",):
-            return OpenRouterEngine()
+            return OpenRouterEngine(model_name=model_name)
         if selected in ("ollama",):
             return OpenAICompatibleEngine(
                 base_url=os.getenv("OLLAMA_BASE_URL", "http://localhost:11434/v1"),
-                model_name=os.getenv("OLLAMA_MODEL_NAME", "llama3.2"),
+                model_name=model_name or os.getenv("OLLAMA_MODEL_NAME", "llama3.2"),
             )
         if selected in ("chatgpt", "openai"):
-            return OpenAICompatibleEngine()
+            return OpenAIEngine(model_name=model_name)
         if selected in ("claude", "anthropic"):
-            return AnthropicEngine()
+            return AnthropicEngine(model_name=model_name)
         if selected in ("offline",):
-            return OfflineGroundedEngine()
+            return OfflineGroundedEngine(
+                model_name=model_name or "offline-grounded-synthesizer"
+            )
         return default_fallback_engine
+
+    @staticmethod
+    def list_providers() -> list[dict[str, object]]:
+        """List available LLM providers, default models, and configuration status."""
+        gemini = GeminiEngine()
+        groq = GroqEngine()
+        openai_eng = OpenAIEngine()
+        openrouter = OpenRouterEngine()
+        return [
+            {
+                "id": "fallback",
+                "label": "Auto-Fallback Cascade",
+                "configured": default_fallback_engine.is_configured(),
+                "default_model": default_fallback_engine.model_name,
+                "models": ["auto"],
+            },
+            {
+                "id": "gemini",
+                "label": "Google Gemini",
+                "configured": gemini.is_configured(),
+                "default_model": gemini._model_name,
+                "models": ["gemini-3.5-flash-lite", "gemini-2.5-pro", "gemini-2.0-flash"],
+            },
+            {
+                "id": "groq",
+                "label": "Groq Cloud",
+                "configured": groq.is_configured(),
+                "default_model": groq._model_name,
+                "models": ["openai/gpt-oss-120b", "openai/gpt-oss-20b"],
+            },
+            {
+                "id": "openai",
+                "label": "OpenAI",
+                "configured": openai_eng.is_configured(),
+                "default_model": openai_eng._model_name,
+                "models": ["gpt-4o-mini", "gpt-4o", "gpt-4.1-mini"],
+            },
+            {
+                "id": "openrouter",
+                "label": "OpenRouter",
+                "configured": openrouter.is_configured(),
+                "default_model": openrouter._model_name,
+                "models": ["meta-llama/llama-3.3-70b-instruct"],
+            },
+            {
+                "id": "ollama",
+                "label": "Ollama (Local)",
+                "configured": True,
+                "default_model": os.getenv("OLLAMA_MODEL_NAME", "llama3.2"),
+                "models": ["llama3.2", "mistral"],
+            },
+            {
+                "id": "offline",
+                "label": "Offline Grounded Synthesizer",
+                "configured": True,
+                "default_model": "offline-grounded-synthesizer",
+                "models": ["offline-grounded-synthesizer"],
+            },
+        ]
 
 
 default_fallback_engine = FallbackInferenceEngine()

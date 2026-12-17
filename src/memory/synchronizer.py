@@ -54,12 +54,17 @@ class CrossSessionMemorySynchronizer:
         session_id: str | None = None,
         user_id: str = "default_user",
         max_tokens: int | None = None,
+        cross_session: bool = False,
+        use_cache: bool = True,
     ) -> MemorySyncContext:
         """Retrieve relevant past memories and synthesize a token-budgeted memory injection block."""
         if not session_id:
-            # Fallback to default session
             session = self.registry.get_or_create_default_session(user_id=user_id)
             session_id = session.session_id
+            effective_user_id = session.user_id
+        else:
+            session = self.registry.get_session(session_id)
+            effective_user_id = session.user_id if session else user_id
 
         perms = self.registry.get_permissions(session_id)
         if not perms.read_enabled:
@@ -74,20 +79,23 @@ class CrossSessionMemorySynchronizer:
 
         budget_limit = max_tokens or perms.max_injected_tokens
 
-        # Retrieve top relevant memories
+        # Strict user isolation; session isolation by default unless cross_session=True
         memories, scores = self.store.search_memories(
             query=query,
-            session_id=None,  # Cross-session retrieval across the shared workspace
+            session_id=None if cross_session else session_id,
+            user_id=effective_user_id,
             top_k=perms.max_injected_memories,
             min_similarity=0.25,
+            use_cache=use_cache,
         )
 
-        # Retrieve relevant session summaries if applicable
         summaries, _ = self.store.search_summaries(
             query=query,
             session_id=session_id,
+            user_id=effective_user_id,
             top_k=1,
             min_similarity=0.25,
+            use_cache=use_cache,
         )
 
         formatted_context, estimated_tokens = self._format_compact_memory_context(
@@ -234,15 +242,21 @@ class CrossSessionMemorySynchronizer:
     # =========================================================================
 
     def capture_web_context(
-        self, request: WebContextCaptureRequest
+        self, request: WebContextCaptureRequest, user_id: str = "default_user"
     ) -> EpisodicMemoryItem:
         """Capture highlighted text and page metadata sent from Browser Extension or Web Client."""
         session_id = request.session_id
+        effective_user_id = user_id
         if not session_id:
             session = self.registry.get_or_create_default_session(
-                user_id="default_user"
+                user_id=user_id
             )
             session_id = session.session_id
+            effective_user_id = session.user_id
+        else:
+            existing = self.registry.get_session(session_id)
+            if existing:
+                effective_user_id = existing.user_id
 
         now = datetime.datetime.now(datetime.timezone.utc).isoformat()
         memory_id = f"web_{uuid.uuid4().hex[:12]}"
@@ -257,7 +271,7 @@ class CrossSessionMemorySynchronizer:
         item = EpisodicMemoryItem(
             memory_id=memory_id,
             session_id=session_id,
-            user_id="default_user",
+            user_id=effective_user_id,
             turn_index=0,
             query=query,
             intent="WEB_CONTEXT",

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from fastapi import APIRouter, HTTPException, Query, status
+from fastapi import APIRouter, Header, HTTPException, Query, status
 from fastapi.responses import PlainTextResponse
 from pydantic import BaseModel, Field
 
@@ -27,8 +27,12 @@ from src.memory.synchronizer import default_memory_synchronizer
 router = APIRouter(prefix="/api/memory", tags=["Cross-Session External Memory & Sync"])
 
 
-def _validate_documents(document_ids: list[str]) -> list[str]:
-    if any(default_store.get(document_id) is None for document_id in document_ids):
+def _resolve_user(x_user_id: str | None) -> str:
+    return (x_user_id or "default_user").strip() or "default_user"
+
+
+def _validate_documents(document_ids: list[str], owner_id: str) -> list[str]:
+    if any(default_store.get(document_id, owner_id=owner_id) is None for document_id in document_ids):
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="One or more documents were not found.",
@@ -36,12 +40,14 @@ def _validate_documents(document_ids: list[str]) -> list[str]:
     return document_ids
 
 
-def _validate_session(session_id: str) -> None:
-    if default_session_registry.get_session(session_id) is None:
+def _validate_session(session_id: str, owner_id: str = "default_user") -> Session:
+    session = default_session_registry.get_session(session_id)
+    if session is None or session.user_id != owner_id:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=f"Session with ID '{session_id}' not found.",
         )
+    return session
 
 
 class CreateSessionRequest(BaseModel):
@@ -115,9 +121,12 @@ class PostInferenceSyncRequest(BaseModel):
 )
 def list_sessions(
     is_active: bool | None = Query(default=None, description="Filter by active status"),
+    x_user_id: str = Header(default="default_user", alias="X-User-Id"),
 ) -> list[Session]:
-    """Retrieve all sessions ordered by most recently updated."""
-    return default_session_registry.list_sessions(is_active=is_active)
+    """Retrieve all sessions for the user ordered by most recently updated."""
+    return default_session_registry.list_sessions(
+        user_id=_resolve_user(x_user_id), is_active=is_active
+    )
 
 
 @router.post(
@@ -126,11 +135,16 @@ def list_sessions(
     status_code=status.HTTP_201_CREATED,
     summary="Create a new conversational session",
 )
-def create_session(payload: CreateSessionRequest) -> Session:
+def create_session(
+    payload: CreateSessionRequest,
+    x_user_id: str = Header(default="default_user", alias="X-User-Id"),
+) -> Session:
     """Create a new conversational session with default permissions."""
+    owner_id = _resolve_user(x_user_id)
     return default_session_registry.create_session(
+        user_id=owner_id,
         title=payload.title,
-        active_document_ids=_validate_documents(payload.active_document_ids),
+        active_document_ids=_validate_documents(payload.active_document_ids, owner_id),
         metadata=payload.metadata,
     )
 
@@ -141,16 +155,17 @@ def create_session(payload: CreateSessionRequest) -> Session:
     status_code=status.HTTP_200_OK,
     summary="Get full session details, turns, and persistent summaries",
 )
-def get_session_details(session_id: str) -> SessionDetailsResponse:
+def get_session_details(
+    session_id: str,
+    x_user_id: str = Header(default="default_user", alias="X-User-Id"),
+) -> SessionDetailsResponse:
     """Fetch session metadata, permissions, episodic turns, and summaries."""
+    owner_id = _resolve_user(x_user_id)
+    _validate_session(session_id, owner_id)
     session, turns, summaries = default_session_registry.inspect_session_memory(
         session_id
     )
-    if not session:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"Session with ID '{session_id}' not found.",
-        )
+    assert session is not None
     permissions = default_session_registry.get_permissions(session_id)
     return SessionDetailsResponse(
         session=session,
@@ -166,10 +181,18 @@ def get_session_details(session_id: str) -> SessionDetailsResponse:
     status_code=status.HTTP_200_OK,
     summary="Update session title, active documents, or status",
 )
-def update_session(session_id: str, payload: UpdateSessionRequest) -> Session:
+def update_session(
+    session_id: str,
+    payload: UpdateSessionRequest,
+    x_user_id: str = Header(default="default_user", alias="X-User-Id"),
+) -> Session:
     """Update mutable attributes of a session."""
+    owner_id = _resolve_user(x_user_id)
+    _validate_session(session_id, owner_id)
     if payload.active_document_ids is not None:
-        payload.active_document_ids = _validate_documents(payload.active_document_ids)
+        payload.active_document_ids = _validate_documents(
+            payload.active_document_ids, owner_id
+        )
     updated = default_session_registry.update_session(
         session_id=session_id,
         title=payload.title,
@@ -177,11 +200,7 @@ def update_session(session_id: str, payload: UpdateSessionRequest) -> Session:
         is_active=payload.is_active,
         metadata=payload.metadata,
     )
-    if not updated:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"Session with ID '{session_id}' not found.",
-        )
+    assert updated is not None
     return updated
 
 
@@ -190,14 +209,14 @@ def update_session(session_id: str, payload: UpdateSessionRequest) -> Session:
     status_code=status.HTTP_200_OK,
     summary="Delete a session and all its associated memories",
 )
-def delete_session(session_id: str) -> dict[str, Any]:
+def delete_session(
+    session_id: str,
+    x_user_id: str = Header(default="default_user", alias="X-User-Id"),
+) -> dict[str, Any]:
     """Permanently delete a session, its permissions, and episodic memory entries."""
-    deleted = default_session_registry.delete_session(session_id)
-    if not deleted:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"Session with ID '{session_id}' not found.",
-        )
+    owner_id = _resolve_user(x_user_id)
+    _validate_session(session_id, owner_id)
+    default_session_registry.delete_session(session_id)
     return {"status": "deleted", "session_id": session_id}
 
 
@@ -212,14 +231,12 @@ def delete_session(session_id: str) -> dict[str, Any]:
     status_code=status.HTTP_200_OK,
     summary="Get read/write permissions for a session",
 )
-def get_session_permissions(session_id: str) -> MemoryPermissions:
+def get_session_permissions(
+    session_id: str,
+    x_user_id: str = Header(default="default_user", alias="X-User-Id"),
+) -> MemoryPermissions:
     """Retrieve fine-grained memory permissions for a specific session."""
-    session = default_session_registry.get_session(session_id)
-    if not session:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"Session with ID '{session_id}' not found.",
-        )
+    _validate_session(session_id, _resolve_user(x_user_id))
     return default_session_registry.get_permissions(session_id)
 
 
@@ -230,15 +247,12 @@ def get_session_permissions(session_id: str) -> MemoryPermissions:
     summary="Update read/write permissions for a session",
 )
 def update_session_permissions(
-    session_id: str, permissions: MemoryPermissions
+    session_id: str,
+    permissions: MemoryPermissions,
+    x_user_id: str = Header(default="default_user", alias="X-User-Id"),
 ) -> MemoryPermissions:
     """Update and persist read/write memory permissions for a session."""
-    session = default_session_registry.get_session(session_id)
-    if not session:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"Session with ID '{session_id}' not found.",
-        )
+    _validate_session(session_id, _resolve_user(x_user_id))
     return default_session_registry.set_permissions(session_id, permissions)
 
 
@@ -252,14 +266,12 @@ def update_session_permissions(
     status_code=status.HTTP_200_OK,
     summary="Clear all episodic memories and summaries for a session",
 )
-def clear_session_memory(session_id: str) -> dict[str, Any]:
+def clear_session_memory(
+    session_id: str,
+    x_user_id: str = Header(default="default_user", alias="X-User-Id"),
+) -> dict[str, Any]:
     """Wipe memories for a session without deleting the session itself."""
-    session = default_session_registry.get_session(session_id)
-    if not session:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"Session with ID '{session_id}' not found.",
-        )
+    _validate_session(session_id, _resolve_user(x_user_id))
     default_session_registry.clear_session_memory(session_id)
     return {"status": "cleared", "session_id": session_id}
 
@@ -270,14 +282,12 @@ def clear_session_memory(session_id: str) -> dict[str, Any]:
     status_code=status.HTTP_200_OK,
     summary="Force hierarchical summarization of session memories",
 )
-def force_session_summary(session_id: str) -> HierarchicalSummary:
+def force_session_summary(
+    session_id: str,
+    x_user_id: str = Header(default="default_user", alias="X-User-Id"),
+) -> HierarchicalSummary:
     """Condense all interactions in the session into a fresh persistent summary."""
-    session = default_session_registry.get_session(session_id)
-    if not session:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"Session with ID '{session_id}' not found.",
-        )
+    session = _validate_session(session_id, _resolve_user(x_user_id))
     memories = default_memory_store.list_session_memories(session_id)
     summary = default_hierarchical_summarizer.summarize_session(session, memories)
     return default_memory_store.save_summary(summary)
@@ -290,14 +300,12 @@ def force_session_summary(session_id: str) -> HierarchicalSummary:
 def export_session_memory(
     session_id: str,
     format: str = Query(default="json", pattern=r"^(json|markdown)$"),
+    x_user_id: str = Header(default="default_user", alias="X-User-Id"),
 ):
     """Export the session history, verified facts, and summaries."""
+    _validate_session(session_id, _resolve_user(x_user_id))
     export_data = default_session_registry.export_session_memory(session_id)
-    if not export_data:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"Session with ID '{session_id}' not found.",
-        )
+    assert export_data is not None
 
     if format == "markdown":
         return PlainTextResponse(export_data.markdown_text, media_type="text/markdown")
@@ -315,13 +323,18 @@ def export_session_memory(
     status_code=status.HTTP_200_OK,
     summary="Perform semantic vector search over external memory",
 )
-def search_memory(payload: MemorySearchQuery) -> MemorySearchResult:
+def search_memory(
+    payload: MemorySearchQuery,
+    x_user_id: str = Header(default="default_user", alias="X-User-Id"),
+) -> MemorySearchResult:
     """Search past episodic interaction turns and summaries by semantic similarity."""
+    owner_id = _resolve_user(x_user_id)
     if payload.session_id:
-        _validate_session(payload.session_id)
+        _validate_session(payload.session_id, owner_id)
     memories, scores = default_memory_store.search_memories(
         query=payload.query,
         session_id=payload.session_id,
+        user_id=owner_id,
         top_k=payload.top_k,
         min_similarity=payload.min_similarity,
     )
@@ -331,6 +344,7 @@ def search_memory(payload: MemorySearchQuery) -> MemorySearchResult:
         summaries, _ = default_memory_store.search_summaries(
             query=payload.query,
             session_id=payload.session_id,
+            user_id=owner_id,
             top_k=2,
             min_similarity=payload.min_similarity,
         )
@@ -350,11 +364,15 @@ def search_memory(payload: MemorySearchQuery) -> MemorySearchResult:
     status_code=status.HTTP_201_CREATED,
     summary="Capture web page text and context from Browser Extension or Client",
 )
-def capture_web_context(payload: WebContextCaptureRequest) -> EpisodicMemoryItem:
+def capture_web_context(
+    payload: WebContextCaptureRequest,
+    x_user_id: str = Header(default="default_user", alias="X-User-Id"),
+) -> EpisodicMemoryItem:
     """Ingest highlighted web text, URL, and page title directly into session memory."""
+    owner_id = _resolve_user(x_user_id)
     if payload.session_id:
-        _validate_session(payload.session_id)
-    return default_memory_synchronizer.capture_web_context(payload)
+        _validate_session(payload.session_id, owner_id)
+    return default_memory_synchronizer.capture_web_context(payload, user_id=owner_id)
 
 
 @router.post(
@@ -367,13 +385,16 @@ def pre_inference_sync(
     query: str = Query(..., description="Current query"),
     session_id: str | None = Query(default=None, description="Session ID"),
     max_tokens: int | None = Query(default=None, description="Max token budget"),
+    x_user_id: str = Header(default="default_user", alias="X-User-Id"),
 ) -> MemorySyncContext:
     """Preview or retrieve the compact memory block that will be injected before inference."""
+    owner_id = _resolve_user(x_user_id)
     if session_id:
-        _validate_session(session_id)
+        _validate_session(session_id, owner_id)
     return default_memory_synchronizer.pre_inference_sync(
         query=query,
         session_id=session_id,
+        user_id=owner_id,
         max_tokens=max_tokens,
     )
 
@@ -384,9 +405,13 @@ def pre_inference_sync(
     status_code=status.HTTP_201_CREATED,
     summary="Post-inference memory sync: store interaction turn and verified facts",
 )
-def post_inference_sync(payload: PostInferenceSyncRequest) -> EpisodicMemoryItem:
+def post_inference_sync(
+    payload: PostInferenceSyncRequest,
+    x_user_id: str = Header(default="default_user", alias="X-User-Id"),
+) -> EpisodicMemoryItem:
     """Store verified interaction turn into external episodic memory."""
-    _validate_session(payload.session_id)
+    owner_id = _resolve_user(x_user_id)
+    _validate_session(payload.session_id, owner_id)
     item = default_memory_synchronizer.post_inference_sync(
         session_id=payload.session_id,
         query=payload.query,
@@ -394,6 +419,7 @@ def post_inference_sync(payload: PostInferenceSyncRequest) -> EpisodicMemoryItem
         intent=payload.intent,
         referenced_doc_ids=payload.referenced_doc_ids,
         tags=payload.tags,
+        user_id=owner_id,
     )
     if not item:
         raise HTTPException(
@@ -408,9 +434,12 @@ def post_inference_sync(payload: PostInferenceSyncRequest) -> EpisodicMemoryItem
     status_code=status.HTTP_200_OK,
     summary="Get status and telemetry of external memory store",
 )
-def get_memory_status() -> dict[str, Any]:
-    """Retrieve memory status and counts for the shared workspace."""
-    sessions = default_memory_store.list_sessions()
+def get_memory_status(
+    x_user_id: str = Header(default="default_user", alias="X-User-Id"),
+) -> dict[str, Any]:
+    """Retrieve memory status and counts for the user workspace."""
+    owner_id = _resolve_user(x_user_id)
+    sessions = default_memory_store.list_sessions(user_id=owner_id)
     active_sessions = [s for s in sessions if s.is_active]
     return {
         "status": "ready",

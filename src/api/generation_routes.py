@@ -7,17 +7,22 @@ import logging
 import time
 from typing import Any
 
-from fastapi import APIRouter, HTTPException, status
+from fastapi import APIRouter, Header, HTTPException, status
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
+from src.chunking.tokenizer import count_tokens
 from src.context.compactor import default_context_compactor
+from src.context.models import CompactedEvidence
+from src.generation.engine import EngineFactory
 from src.generation.generator import default_grounded_generator
 from src.generation.models import (
     ComparisonResponse,
     GenerationRequest,
     GenerationResponse,
+    NaiveGenerationResponse,
 )
+from src.memory.models import EpisodicMemoryItem, Session
 from src.memory.session_registry import default_session_registry
 from src.query_processing.models import ConversationTurn
 from src.reranking.reranker import default_reranker
@@ -27,12 +32,71 @@ router = APIRouter(prefix="/api/generate", tags=["Grounded Generation & Guardrai
 logger = logging.getLogger("uvicorn.error")
 
 
-def _validate_session(session_id: str) -> None:
-    if default_session_registry.get_session(session_id) is None:
+def _resolve_user(x_user_id: str | None) -> str:
+    return (x_user_id or "default_user").strip() or "default_user"
+
+
+def _validate_session(session_id: str, owner_id: str = "default_user") -> Session:
+    session = default_session_registry.get_session(session_id)
+    if session is None or session.user_id != owner_id:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=f"Session with ID '{session_id}' not found.",
         )
+    return session
+
+
+def _scoped_filters(
+    explicit_filters: dict[str, Any] | None,
+    owner_id: str,
+    session: Session | None,
+) -> dict[str, Any]:
+    """Enforce user-level and session-level document isolation on retrieval filters."""
+    scoped = dict(explicit_filters or {})
+    scoped["owner_id"] = owner_id
+    if (
+        session is not None
+        and session.active_document_ids
+        and "document_id" not in scoped
+        and "doc_id" not in scoped
+    ):
+        scoped["document_id"] = list(session.active_document_ids)
+    return scoped
+
+
+def _load_scoped_document_text(
+    filters: dict[str, Any] | None,
+    owner_id: str,
+    session: Session | None,
+) -> str:
+    """Load raw document text strictly scoped to the user and session."""
+    from src.ingestion.store import default_store
+
+    target_doc = (filters or {}).get("document_id") or (filters or {}).get("doc_id")
+    if isinstance(target_doc, str) and target_doc:
+        doc = default_store.get(target_doc, owner_id=owner_id)
+        if doc and doc.content:
+            return doc.content
+        return ""
+    if isinstance(target_doc, list) and target_doc:
+        parts = []
+        for doc_id in target_doc:
+            doc = default_store.get(str(doc_id), owner_id=owner_id)
+            if doc and doc.content:
+                parts.append(doc.content)
+        return "\n\n".join(parts)
+
+    if session is not None and session.active_document_ids:
+        parts = []
+        for doc_id in session.active_document_ids:
+            doc = default_store.get(doc_id, owner_id=owner_id)
+            if doc and doc.content:
+                parts.append(doc.content)
+        if parts:
+            return "\n\n".join(parts)
+
+    all_docs = default_store.list_all_documents(owner_id=owner_id)
+    return "\n\n".join(d.content for d in all_docs if d.content)
 
 
 class FullQAPipelineRequest(BaseModel):
@@ -108,12 +172,40 @@ class FullQAPipelineRequest(BaseModel):
     )
     provider: str | None = Field(
         default=None,
-        description="Optional LLM provider override ('offline', 'openai', 'gemini', 'ollama').",
+        description="Optional LLM provider override ('offline', 'openai', 'gemini', 'groq', 'ollama').",
+    )
+    model_name: str | None = Field(
+        default=None,
+        description="Optional model identifier override for the chosen provider.",
     )
     session_id: str | None = Field(
         default=None,
         description="Optional session ID to enable cross-session external memory sync (Module 7).",
     )
+    use_cache: bool = Field(
+        default=True,
+        description="Whether to use LRU/TTL embedding & retrieval caching.",
+    )
+    compare_with_full_context: bool = Field(
+        default=False,
+        description="When true on chat endpoint, also compute a full-context baseline response.",
+    )
+
+
+class ChatTurnResponse(BaseModel):
+    """Multi-turn grounded chat response with memory, citations, and token telemetry."""
+
+    session_id: str
+    grounded: GenerationResponse
+    evidence_items: list[CompactedEvidence] = Field(default_factory=list)
+    injected_memories: list[EpisodicMemoryItem] = Field(default_factory=list)
+    memory_tokens: int = 0
+    chunk_tokens: int = 0
+    query_tokens: int = 0
+    total_context_tokens: int = 0
+    token_budget: int = 4000
+    cache_hit: bool = False
+    naive_comparison: NaiveGenerationResponse | None = None
 
 
 @router.post(
@@ -151,46 +243,59 @@ def stream_grounded_answer(payload: GenerationRequest) -> StreamingResponse:
     return StreamingResponse(generator, media_type="text/event-stream")
 
 
-@router.post(
-    "/pipeline/qa",
-    response_model=GenerationResponse,
+@router.get(
+    "/providers",
     status_code=status.HTTP_200_OK,
-    summary="End-to-End Pipeline: Retrieval (M3) -> Reranking (M4) -> Compaction (M5) -> Generation (M6) + Optional Memory (M7)",
+    summary="List configurable LLM providers and default models",
 )
-def run_full_qa_pipeline(payload: FullQAPipelineRequest) -> GenerationResponse:
-    """Execute end-to-end question answering pipeline:
+def list_llm_providers() -> list[dict[str, Any]]:
+    """Return supported LLM providers, default models, and API key availability."""
+    return EngineFactory.list_providers()
 
-    1. Pre-Inference Memory Sync (if session_id provided)
-    2. Hybrid Retrieval (Dense FAISS + Sparse BM25 + RRF)
-    3. Cross-Encoder Reranking & Pruning
-    4. Extractive Context Compaction & Lost-in-the-Middle Reordering
-    5. Evidence Sufficiency Assessment & Truthful Abstention Protocol
-    6. Grounded LLM Generation & Sentence-Level NLI Verification
-    7. Post-Inference Memory Sync (verified facts & persistent summaries)
-    """
-    # 0. Optional Module 7: Pre-Inference Memory Sync
+
+def _execute_qa_pipeline(
+    payload: FullQAPipelineRequest, owner_id: str
+) -> tuple[
+    GenerationResponse,
+    list[CompactedEvidence],
+    list[EpisodicMemoryItem],
+    int,
+    int,
+    int,
+    bool,
+    Session | None,
+]:
+    session: Session | None = None
     memory_context_str: str | None = None
+    injected_memories: list[EpisodicMemoryItem] = []
+    memory_tokens = 0
+
     if payload.session_id:
-        _validate_session(payload.session_id)
+        session = _validate_session(payload.session_id, owner_id)
         from src.memory.synchronizer import default_memory_synchronizer
 
         sync_ctx = default_memory_synchronizer.pre_inference_sync(
             query=payload.query,
             session_id=payload.session_id,
+            user_id=owner_id,
+            use_cache=payload.use_cache,
         )
         if sync_ctx.read_enabled and sync_ctx.formatted_memory_context:
             memory_context_str = sync_ctx.formatted_memory_context
+            injected_memories = sync_ctx.injected_memories
+            memory_tokens = sync_ctx.estimated_tokens
 
-    # 1. Module 3: Hybrid Retrieval
+    scoped_filters = _scoped_filters(payload.filters, owner_id, session)
+
     retrieval_res = default_hybrid_retriever.retrieve(
         query=payload.query,
         conversation_history=payload.conversation_history,
-        filters=payload.filters,
+        filters=scoped_filters,
         top_k_fused=payload.top_k_fused,
         enable_hyde=payload.enable_hyde,
+        use_cache=payload.use_cache,
     )
 
-    # 2. Module 4: Cross-Encoder Reranking & Pruning
     ranked_context = default_reranker.rerank_retrieval_response(
         response=retrieval_res,
         threshold=payload.rerank_threshold,
@@ -198,14 +303,16 @@ def run_full_qa_pipeline(payload: FullQAPipelineRequest) -> GenerationResponse:
         adaptive_pruning=payload.adaptive_pruning,
     )
 
-    # 3. Module 5: Extractive Context Compaction & Reordering
+    query_tokens = count_tokens(payload.query)
+    remaining_chunk_budget = max(
+        100, payload.max_token_budget - query_tokens - memory_tokens
+    )
     compacted_context = default_context_compactor.compact(
         query=payload.query,
         chunks=ranked_context.chunks,
-        max_token_budget=payload.max_token_budget,
+        max_token_budget=remaining_chunk_budget,
     )
 
-    # 4 & 5. Module 6: Grounded Generation & Guardrails
     response = default_grounded_generator.generate(
         query=payload.query,
         context=compacted_context,
@@ -215,10 +322,10 @@ def run_full_qa_pipeline(payload: FullQAPipelineRequest) -> GenerationResponse:
         temperature=payload.temperature,
         max_tokens=payload.max_tokens,
         provider=payload.provider,
+        model_name=payload.model_name,
         memory_context=memory_context_str,
     )
 
-    # 6. Optional Module 7: Post-Inference Memory Sync
     if payload.session_id:
         from src.memory.synchronizer import default_memory_synchronizer
 
@@ -228,9 +335,90 @@ def run_full_qa_pipeline(payload: FullQAPipelineRequest) -> GenerationResponse:
             answer=response.answer,
             grounding_report=response.grounding_report,
             referenced_doc_ids=[c.document_id for c in ranked_context.chunks],
+            user_id=owner_id,
         )
 
+    return (
+        response,
+        compacted_context.evidence_items,
+        injected_memories,
+        memory_tokens,
+        compacted_context.total_tokens,
+        query_tokens,
+        retrieval_res.cache_hit,
+        session,
+    )
+
+
+@router.post(
+    "/pipeline/qa",
+    response_model=GenerationResponse,
+    status_code=status.HTTP_200_OK,
+    summary="End-to-End Pipeline: Retrieval (M3) -> Reranking (M4) -> Compaction (M5) -> Generation (M6) + Optional Memory (M7)",
+)
+def run_full_qa_pipeline(
+    payload: FullQAPipelineRequest,
+    x_user_id: str = Header(default="default_user", alias="X-User-Id"),
+) -> GenerationResponse:
+    """Execute end-to-end question answering pipeline."""
+    response, *_ = _execute_qa_pipeline(payload, _resolve_user(x_user_id))
     return response
+
+
+@router.post(
+    "/chat",
+    response_model=ChatTurnResponse,
+    status_code=status.HTTP_200_OK,
+    summary="Multi-turn grounded chat turn with persistent external memory and token budget telemetry",
+)
+def chat_turn(
+    payload: FullQAPipelineRequest,
+    x_user_id: str = Header(default="default_user", alias="X-User-Id"),
+) -> ChatTurnResponse:
+    """Execute a multi-turn chat query with external memory, session document isolation, and citations."""
+    owner_id = _resolve_user(x_user_id)
+    session_id = payload.session_id
+    if not session_id:
+        created = default_session_registry.get_or_create_default_session(
+            user_id=owner_id
+        )
+        session_id = created.session_id
+        payload = payload.model_copy(update={"session_id": session_id})
+
+    (
+        grounded,
+        evidence_items,
+        injected_memories,
+        memory_tokens,
+        chunk_tokens,
+        query_tokens,
+        cache_hit,
+        session,
+    ) = _execute_qa_pipeline(payload, owner_id)
+
+    naive_res: NaiveGenerationResponse | None = None
+    if payload.compare_with_full_context:
+        doc_text = _load_scoped_document_text(payload.filters, owner_id, session)
+        naive_res = default_grounded_generator.generate_naive(
+            query=payload.query,
+            document_text=doc_text,
+            provider=payload.provider,
+            model_name=payload.model_name,
+        )
+
+    return ChatTurnResponse(
+        session_id=session_id,
+        grounded=grounded,
+        evidence_items=evidence_items,
+        injected_memories=injected_memories,
+        memory_tokens=memory_tokens,
+        chunk_tokens=chunk_tokens,
+        query_tokens=query_tokens,
+        total_context_tokens=memory_tokens + chunk_tokens + query_tokens,
+        token_budget=payload.max_token_budget,
+        cache_hit=cache_hit,
+        naive_comparison=naive_res,
+    )
 
 
 @router.post(
@@ -239,34 +427,24 @@ def run_full_qa_pipeline(payload: FullQAPipelineRequest) -> GenerationResponse:
     status_code=status.HTTP_200_OK,
     summary="Side-by-Side Comparison: Naive LLM vs Our Grounded Mitigation Pipeline",
 )
-def compare_naive_vs_grounded(payload: FullQAPipelineRequest) -> ComparisonResponse:
+def compare_naive_vs_grounded(
+    payload: FullQAPipelineRequest,
+    x_user_id: str = Header(default="default_user", alias="X-User-Id"),
+) -> ComparisonResponse:
     """Execute both pipelines in parallel on the same query:
 
     1. Naive baseline LLM (direct ungrounded generation)
     2. Full Grounded Mitigation Pipeline (Retrieval + Rerank + Compaction + Gate + Citations + NLI Verification)
     """
-    # 1. Run Grounded Pipeline (the complete multi-stage mitigation pipeline)
-    grounded_res = run_full_qa_pipeline(payload)
+    owner_id = _resolve_user(x_user_id)
+    grounded_res, _, _, _, _, _, _, session = _execute_qa_pipeline(payload, owner_id)
+    entire_document_text = _load_scoped_document_text(payload.filters, owner_id, session)
 
-    # 2. Extract entire document text for Naive LLM (monolithic prompt baseline)
-    from src.ingestion.store import default_store
-
-    entire_document_text = ""
-    if payload.filters and "document_id" in payload.filters:
-        doc = default_store.get(payload.filters["document_id"])
-        if doc and doc.content:
-            entire_document_text = doc.content
-
-    if not entire_document_text:
-        all_docs = default_store.list_all_documents()
-        if all_docs:
-            entire_document_text = "\n\n".join(d.content for d in all_docs if d.content)
-
-    # 3. Run Naive Baseline with the ENTIRE document and the query directly
     naive_res = default_grounded_generator.generate_naive(
         query=payload.query,
         document_text=entire_document_text,
         provider=payload.provider,
+        model_name=payload.model_name,
     )
 
     # 3. Assemble Comparative Metrics
@@ -302,10 +480,14 @@ def compare_naive_vs_grounded(payload: FullQAPipelineRequest) -> ComparisonRespo
     status_code=status.HTTP_200_OK,
     summary="Stream Real-Time Side-by-Side Comparison: Naive LLM vs Grounded Mitigation Pipeline",
 )
-def stream_compare_pipeline(payload: FullQAPipelineRequest) -> StreamingResponse:
+def stream_compare_pipeline(
+    payload: FullQAPipelineRequest,
+    x_user_id: str = Header(default="default_user", alias="X-User-Id"),
+) -> StreamingResponse:
     """Stream end-to-end question answering comparison with live token streaming and guardrail telemetry."""
-    if payload.session_id:
-        _validate_session(payload.session_id)
+    owner_id = _resolve_user(x_user_id)
+    session = _validate_session(payload.session_id, owner_id) if payload.session_id else None
+    scoped_filters = _scoped_filters(payload.filters, owner_id, session)
 
     def event_stream():
         start_time = time.perf_counter()
@@ -315,8 +497,9 @@ def stream_compare_pipeline(payload: FullQAPipelineRequest) -> StreamingResponse
             retrieval_res = default_hybrid_retriever.retrieve(
                 query=payload.query,
                 conversation_history=payload.conversation_history,
-                filters=payload.filters,
+                filters=scoped_filters,
                 top_k_fused=payload.top_k_fused,
+                use_cache=payload.use_cache,
             )
 
             # Stage 2: Cross-Encoder Rerank
@@ -327,12 +510,32 @@ def stream_compare_pipeline(payload: FullQAPipelineRequest) -> StreamingResponse
                 top_n=payload.rerank_top_n,
             )
 
-            # Stage 3: Extractive Compaction & Reordering
+            # Memory context if applicable (computed before chunk compaction to respect combined budget)
+            memory_context_str = None
+            memory_tokens = 0
+            if payload.session_id:
+                from src.memory.synchronizer import default_memory_synchronizer
+
+                sync_ctx = default_memory_synchronizer.pre_inference_sync(
+                    query=payload.query,
+                    session_id=payload.session_id,
+                    user_id=owner_id,
+                    use_cache=payload.use_cache,
+                )
+                if sync_ctx.read_enabled and sync_ctx.formatted_memory_context:
+                    memory_context_str = sync_ctx.formatted_memory_context
+                    memory_tokens = sync_ctx.estimated_tokens
+
+            # Stage 3: Extractive Compaction & Reordering within combined budget
             yield f"event: stage\ndata: {json.dumps({'stage': 'compaction', 'message': 'Compacting context to budget and mitigating Lost-in-the-Middle...'})}\n\n"
+            query_tokens = count_tokens(payload.query)
+            remaining_chunk_budget = max(
+                100, payload.max_token_budget - query_tokens - memory_tokens
+            )
             compacted_context = default_context_compactor.compact(
                 query=payload.query,
                 chunks=ranked_context.chunks,
-                max_token_budget=payload.max_token_budget,
+                max_token_budget=remaining_chunk_budget,
             )
 
             # Stage 4: Sufficiency Gate
@@ -346,24 +549,10 @@ def stream_compare_pipeline(payload: FullQAPipelineRequest) -> StreamingResponse
             )
             yield f"event: sufficiency\ndata: {json.dumps(sufficiency.model_dump())}\n\n"
 
-            # Memory context if applicable
-            memory_context_str = None
-            if payload.session_id:
-                from src.memory.synchronizer import default_memory_synchronizer
-
-                sync_ctx = default_memory_synchronizer.pre_inference_sync(
-                    query=payload.query,
-                    session_id=payload.session_id,
-                )
-                if sync_ctx.read_enabled and sync_ctx.formatted_memory_context:
-                    memory_context_str = sync_ctx.formatted_memory_context
-
             # Stage 5: Grounded Inference Streaming
-            from src.generation.engine import EngineFactory
-
             engine = (
-                EngineFactory.create_engine(payload.provider)
-                if payload.provider
+                EngineFactory.create_engine(payload.provider, model_name=payload.model_name)
+                if (payload.provider or payload.model_name)
                 else default_grounded_generator.engine
             )
 
@@ -416,24 +605,15 @@ def stream_compare_pipeline(payload: FullQAPipelineRequest) -> StreamingResponse
 
             # Stage 7: Naive Baseline LLM Generation
             yield f"event: stage\ndata: {json.dumps({'stage': 'naive', 'message': 'Evaluating Naive LLM monolithic baseline...'})}\n\n"
-            from src.ingestion.store import default_store
-
-            entire_document_text = ""
-            if payload.filters and "document_id" in payload.filters:
-                doc = default_store.get(payload.filters["document_id"])
-                if doc and doc.content:
-                    entire_document_text = doc.content
-            if not entire_document_text:
-                all_docs = default_store.list_all_documents()
-                if all_docs:
-                    entire_document_text = "\n\n".join(
-                        d.content for d in all_docs if d.content
-                    )
+            entire_document_text = _load_scoped_document_text(
+                payload.filters, owner_id, session
+            )
 
             naive_res = default_grounded_generator.generate_naive(
                 query=payload.query,
                 document_text=entire_document_text,
                 provider=payload.provider,
+                model_name=payload.model_name,
             )
             yield f"event: naive\ndata: {json.dumps(naive_res.model_dump())}\n\n"
 
@@ -466,6 +646,7 @@ def stream_compare_pipeline(payload: FullQAPipelineRequest) -> StreamingResponse
                     referenced_doc_ids=[
                         chunk.document_id for chunk in ranked_context.chunks
                     ],
+                    user_id=owner_id,
                 )
 
             latency_ms = round((time.perf_counter() - start_time) * 1000, 2)

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -30,6 +31,7 @@ class IndexManager:
         self.storage_dir = Path(storage_dir) if storage_dir else Path("data/indexes")
         self.storage_dir.mkdir(parents=True, exist_ok=True)
         self.revision = 0
+        self._invalidation_callbacks: list[Callable[[], None]] = []
 
         self.embedding_engine = embedding_engine or default_embedding_engine
         self.vector_index = FaissVectorIndex(
@@ -60,7 +62,7 @@ class IndexManager:
             self.vector_index.add_chunks(chunks, embeddings)
             self.bm25_index.add_chunks(chunks)
             self.metadata_store.add_chunks(chunks)
-            self.revision += 1
+            self._notify_invalidation()
         except Exception:
             # Keep all indexes in sync if any later write fails.
             self.remove_document(document.id)
@@ -82,7 +84,21 @@ class IndexManager:
         self.vector_index.remove_document(doc_id)
         self.bm25_index.remove_document(doc_id)
         self.metadata_store.remove_document(doc_id)
+        self._notify_invalidation()
+
+    def register_invalidation_callback(self, callback: Callable[[], None]) -> None:
+        """Register a listener invoked whenever indexed documents change."""
+        if callback not in self._invalidation_callbacks:
+            self._invalidation_callbacks.append(callback)
+
+    def _notify_invalidation(self) -> None:
+        """Increment revision and trigger all registered cache invalidation hooks."""
         self.revision += 1
+        for callback in list(self._invalidation_callbacks):
+            try:
+                callback()
+            except Exception:
+                pass
 
     def get_stats(self) -> dict[str, Any]:
         """Retrieve telemetry and counts for all indexes."""
@@ -100,7 +116,7 @@ class IndexManager:
         self.vector_index.clear()
         self.bm25_index.clear()
         self.metadata_store.clear()
-        self.revision += 1
+        self._notify_invalidation()
 
 
 default_index_manager = IndexManager()
