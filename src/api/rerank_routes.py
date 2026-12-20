@@ -34,10 +34,10 @@ class HybridAndRerankRequest(BaseModel):
         description="Candidate pool size to retrieve from Module 3 hybrid fusion before reranking.",
     )
     threshold: float = Field(
-        default=0.15,
+        default=0.0,
         ge=0.0,
         le=1.0,
-        description="Relevance cutoff threshold tau for candidate pruning.",
+        description="Relevance cutoff threshold tau for candidate pruning (0.0 returns full top-N).",
     )
     top_n: int = Field(
         default=20,

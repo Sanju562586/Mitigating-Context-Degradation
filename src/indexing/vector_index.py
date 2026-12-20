@@ -11,12 +11,17 @@ import numpy as np
 
 from src.ingestion.models import DocumentChunk
 
+DEFAULT_HNSW_EF_SEARCH = 128
+AUTO_HNSW_THRESHOLD = 50_000
+
 
 class FaissVectorIndex:
     """FAISS-backed vector index mapping chunks to dense embeddings.
 
     Supports both IndexFlatIP (exact cosine similarity) and IndexHNSWFlat
-    (approximate nearest neighbors with O(log N) search speed and >98% recall).
+    (approximate nearest neighbors with O(log N) search speed). When
+    index_type='auto' (the default), exact IndexFlatIP is used below
+    AUTO_HNSW_THRESHOLD vectors and HNSW is enabled automatically at scale.
     """
 
     def __init__(
@@ -25,8 +30,9 @@ class FaissVectorIndex:
         storage_dir: Path | None = None,
         index_type: str | None = None,
         hnsw_m: int = 32,
-        hnsw_ef_search: int = 64,
+        hnsw_ef_search: int = DEFAULT_HNSW_EF_SEARCH,
         hnsw_ef_construction: int = 64,
+        hnsw_switch_threshold: int = AUTO_HNSW_THRESHOLD,
     ) -> None:
         self.dimension = dimension
         self.storage_dir = Path(storage_dir) if storage_dir else Path("data/indexes")
@@ -34,11 +40,12 @@ class FaissVectorIndex:
 
         self.index_type = (
             index_type
-            or os.environ.get("FAISS_INDEX_TYPE", "hnsw")
+            or os.environ.get("FAISS_INDEX_TYPE", "auto")
         ).lower()
         self.hnsw_m = hnsw_m
         self.hnsw_ef_search = hnsw_ef_search
         self.hnsw_ef_construction = hnsw_ef_construction
+        self.hnsw_switch_threshold = hnsw_switch_threshold
 
         self.index_path = self.storage_dir / "vector_index.faiss"
         self.map_path = self.storage_dir / "vector_id_map.json"
@@ -55,9 +62,12 @@ class FaissVectorIndex:
         # Automatically load existing index if present
         self.load()
 
-    def _build_empty_index(self) -> faiss.Index:
+    def _build_empty_index(self, expected_size: int = 0) -> faiss.Index:
         """Construct an empty FAISS index according to configured index_type."""
-        if self.index_type == "hnsw":
+        use_hnsw = self.index_type == "hnsw" or (
+            self.index_type == "auto" and expected_size >= self.hnsw_switch_threshold
+        )
+        if use_hnsw:
             index = faiss.IndexHNSWFlat(
                 self.dimension, self.hnsw_m, faiss.METRIC_INNER_PRODUCT
             )
@@ -82,6 +92,23 @@ class FaissVectorIndex:
             )
 
         vectors = np.asarray(embeddings, dtype=np.float32)
+
+        # In auto mode, seamlessly upgrade from exact IndexFlatIP to HNSW at scale
+        projected_total = self.total_vectors + len(vectors)
+        if (
+            self.index_type == "auto"
+            and isinstance(self._index, faiss.IndexFlatIP)
+            and projected_total >= self.hnsw_switch_threshold
+        ):
+            upgraded = self._build_empty_index(expected_size=projected_total)
+            existing = [
+                self._embeddings_cache[cid]
+                for cid in self._id_to_chunk
+                if cid in self._embeddings_cache
+            ]
+            if existing:
+                upgraded.add(np.vstack(existing).astype(np.float32))
+            self._index = upgraded
 
         # Append vectors to FAISS index
         self._index.add(vectors)
@@ -145,7 +172,7 @@ class FaissVectorIndex:
                 new_vectors_list.append(self._embeddings_cache[cid])
 
         self._id_to_chunk = new_id_to_chunk
-        self._index = self._build_empty_index()
+        self._index = self._build_empty_index(expected_size=len(new_vectors_list))
 
         if new_vectors_list:
             rebuilt_matrix = np.vstack(new_vectors_list).astype(np.float32)

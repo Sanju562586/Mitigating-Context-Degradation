@@ -53,10 +53,10 @@ class RerankingRequest(BaseModel):
         description="Candidate chunks from Module 3 (e.g. Top-20 RRF pool).",
     )
     threshold: float = Field(
-        default=0.15,
+        default=0.0,
         ge=0.0,
         le=1.0,
-        description="Relevance cutoff threshold tau for candidate pruning.",
+        description="Relevance cutoff threshold tau for candidate pruning (0.0 disables hard pruning).",
     )
     top_n: int = Field(
         default=20,
@@ -67,6 +67,16 @@ class RerankingRequest(BaseModel):
     normalization: str = Field(
         default="sigmoid",
         description="Calibration function to map logits into [0, 1] ('sigmoid' or 'min_max').",
+    )
+    blend_with_initial: bool | None = Field(
+        default=None,
+        description="Optionally override whether to blend cross-encoder score with initial RRF score.",
+    )
+    blend_alpha: float | None = Field(
+        default=None,
+        ge=0.0,
+        le=1.0,
+        description="Optional override weight for cross-encoder score when blending with RRF.",
     )
 
 

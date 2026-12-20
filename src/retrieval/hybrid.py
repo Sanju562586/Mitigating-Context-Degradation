@@ -376,27 +376,25 @@ class HybridRetriever:
             if not sparse_results or len(rel_sparse) > len(sparse_results):
                 sparse_results = rel_sparse
 
-        # Dynamic intent-aware RRF weights if not explicitly overridden
+        # Balanced RRF defaults (k=60, 1.0/1.0); tilt gently only for clear signals
         eff_rrf_k = rrf_k
         if dense_weight is None or sparse_weight is None:
             eff_dense_weight = 1.0
             eff_sparse_weight = 1.0
-            if (
-                processed_query.intent in (QueryIntent.FACTUAL, QueryIntent.KEYWORD_LOOKUP, QueryIntent.INFORMATIONAL)
-                or re.search(r"\b\d{4}\b|[A-Z0-9_-]{3,}|[\\$%^_]", sparse_query)
-            ):
-                # Technical symbols, acronyms, and specific keywords benefit from BM25 lexical precision
-                eff_sparse_weight = 2.5
-                eff_dense_weight = 0.5
-                if rrf_k == 60:
-                    eff_rrf_k = 20
+            has_exact_identifier = bool(
+                re.search(
+                    r'"[^"]{2,}"|\b[A-Za-z]+[-_]\d[\w-]*\b|\b[A-Z]{2,}[-_]?\d+\b|\b[A-Za-z0-9]+_[A-Za-z0-9_]+\b',
+                    sparse_query,
+                )
+            )
+            if has_exact_identifier:
+                # Exact quoted phrases, error codes, CVE/ticket IDs, and snake_case symbols benefit from a mild BM25 tilt
+                eff_sparse_weight = 1.35
+                eff_dense_weight = 0.85
             elif processed_query.intent in (QueryIntent.SUMMARY, QueryIntent.EXPLORATORY):
                 # Broad thematic questions benefit from dense semantic vector matching
                 eff_dense_weight = 1.2
                 eff_sparse_weight = 0.8
-            elif processed_query.intent == QueryIntent.COMPARISON:
-                eff_dense_weight = 1.05
-                eff_sparse_weight = 1.05
 
             dense_weight = dense_weight if dense_weight is not None else eff_dense_weight
             sparse_weight = sparse_weight if sparse_weight is not None else eff_sparse_weight

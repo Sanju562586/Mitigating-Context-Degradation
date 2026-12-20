@@ -40,8 +40,40 @@ class FilterExtractor:
         "report": "RESEARCH_PAPER",
     }
 
+    # Reject numbers attached to fractions, codes, or measurement units (e.g. "1/2000", "2000 mg", "CVE-2024")
+    _YEAR_UNIT_FOLLOW = (
+        r"(?!\s*(?:mg|mcg|ug|g|kg|ml|l|dl|iu|kcal|cal|hz|khz|mhz|ghz|rpm|fps|ppm|ppb|"
+        r"mm|cm|m|km|ft|in|lb|oz|ms|sec|s|min|hr|hrs|days?|weeks?|months?|years?|"
+        r"tokens?|bytes?|kb|mb|gb|tb|px|%|percent)\b)"
+    )
+
     def __init__(self) -> None:
-        self.year_pattern = re.compile(r"\b(19\d{2}|20\d{2})\b")
+        # Require explicit temporal context cues so bare numbers, ratios, dosages, or IDs are ignored.
+        self.year_patterns = [
+            # e.g. "in 2024", "since 1979", "from 2020", "FY 2024", "Q1 2024", "year 2025"
+            re.compile(
+                r"\b(?:in|since|from|during|before|after|by|until|as\s+of|year|fy|q[1-4])\s+"
+                r"(?<![/\-])(19\d{2}|20\d{2})(?![/\-\d])"
+                + self._YEAR_UNIT_FOLLOW,
+                re.IGNORECASE,
+            ),
+            # e.g. "FY2024", "Q3-2024"
+            re.compile(
+                r"\b(?:fy|q[1-4])[- ]?(19\d{2}|20\d{2})\b",
+                re.IGNORECASE,
+            ),
+            # e.g. "2025 leave policy", "2024 engineering policy", "2023 annual report"
+            re.compile(
+                r"(?<![/\w\-])(19\d{2}|20\d{2})(?![/\-\d])\s+"
+                r"(?:[a-z]+\s+){0,2}"
+                r"(?:policy|policies|handbook|guidelines?|report|budget|plan|strategy|"
+                r"spec|specification|contract|memo|update|release|version|revision|"
+                r"audit|review|edition|roadmap|framework|standard|law|act|rule|"
+                r"regulation|guidance|results|earnings|forecast|survey|study|data|"
+                r"metrics|targets|goals)\b",
+                re.IGNORECASE,
+            ),
+        ]
         # Build department regex pattern sorted by length descending so "human resources" matches before "hr"
         self.sorted_depts = sorted(self.KNOWN_DEPARTMENTS.keys(), key=len, reverse=True)
         self.dept_pattern = re.compile(
@@ -49,15 +81,23 @@ class FilterExtractor:
             re.IGNORECASE,
         )
 
+    def _extract_year(self, query: str) -> int | None:
+        """Extract a publication/policy year only when supported by temporal context cues."""
+        for pattern in self.year_patterns:
+            match = pattern.search(query)
+            if match:
+                return int(match.group(1))
+        return None
+
     def extract(self, query: str) -> tuple[str, dict[str, Any]]:
         """Extract metadata filters and return (cleaned_search_query, filters)."""
         raw_q = query.strip()
         filters: dict[str, Any] = {}
 
-        # 1. Extract Year
-        year_match = self.year_pattern.search(raw_q)
-        if year_match:
-            filters["year"] = int(year_match.group(1))
+        # 1. Extract Year (context-guarded)
+        year = self._extract_year(raw_q)
+        if year is not None:
+            filters["year"] = year
 
         # 2. Extract Department
         dept_match = None

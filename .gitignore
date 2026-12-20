@@ -45,6 +45,7 @@ data/open_ragbench*/
 data/*open_ragbench*
 data/test_files/
 data/eval/
+data/beir/
 benchmark_data/
 test_data/
 *open_ragbench*.json
