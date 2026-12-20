@@ -48,11 +48,15 @@ class DocumentStore:
         document.id = scoped_id
         document.metadata.document_id = scoped_id
         document.metadata.extra["owner_id"] = owner_id
+        id_map = {chunk.id: f"{scoped_id}_chunk_{idx}" for idx, chunk in enumerate(document.chunks)}
         for idx, chunk in enumerate(document.chunks):
             chunk.id = f"{scoped_id}_chunk_{idx}"
             chunk.document_id = scoped_id
             chunk.metadata["chunk_id"] = chunk.id
             chunk.metadata["owner_id"] = owner_id
+            if chunk.parent_id and chunk.parent_id in id_map:
+                chunk.parent_id = id_map[chunk.parent_id]
+                chunk.metadata["parent_id"] = chunk.parent_id
             chunk.metadata["prev_chunk_id"] = (
                 f"{scoped_id}_chunk_{idx - 1}" if idx else None
             )

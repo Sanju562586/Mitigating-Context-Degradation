@@ -116,13 +116,19 @@ export const GroundedQA: React.FC<GroundedQAProps> = ({
     }
   }, []);
 
-  const refreshSessions = useCallback(async () => {
+  const refreshSessions = useCallback(async (preserveSessionId?: string) => {
     try {
       const existing = await fetchSessions();
       if (existing.length > 0) {
         setSessions(existing);
-        setSessionId(existing[0].session_id);
-        await loadSessionMessages(existing[0].session_id);
+        const target =
+          preserveSessionId && existing.some((s) => s.session_id === preserveSessionId)
+            ? preserveSessionId
+            : existing[0].session_id;
+        setSessionId(target);
+        if (target !== preserveSessionId) {
+          await loadSessionMessages(target);
+        }
         return;
       }
       const created = await createSession("Conversation 1");
@@ -161,7 +167,7 @@ export const GroundedQA: React.FC<GroundedQAProps> = ({
   const handleDocumentIngested = (document: Document) => {
     onUploadSuccess(document);
     setIsUploaderOpen(false);
-    void refreshSessions();
+    void refreshSessions(sessionId);
   };
 
   const selectedProviderMeta = providers.find((item) => item.id === provider);
@@ -205,6 +211,13 @@ export const GroundedQA: React.FC<GroundedQAProps> = ({
       });
 
       setSessionId(res.session_id);
+      setSessions((prev) =>
+        prev.map((sess) =>
+          sess.session_id === res.session_id
+            ? { ...sess, turn_count: sess.turn_count + 1 }
+            : sess
+        )
+      );
       onContext(question, res.evidence_items);
       onCacheUpdated?.();
 

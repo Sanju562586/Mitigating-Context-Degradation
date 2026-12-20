@@ -707,7 +707,7 @@ function TokenAndContextProgression({ points }: { points: EvaluationTurnPoint[] 
               <path d={pathD} fill="none" stroke={stroke} strokeWidth="2.5" />
               {mPts.map((p) => (
                 <circle
-                  key={`${method}-${p.turn_index}`}
+                  key={`${method}-${p.query_id}-${p.turn_index}`}
                   cx={xForTurn(p.turn_index)}
                   cy={yForTokens(p.input_tokens ?? 0)}
                   r="3.5"

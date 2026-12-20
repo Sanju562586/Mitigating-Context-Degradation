@@ -463,6 +463,9 @@ class AnthropicEngine(BaseInferenceEngine):
     def model_name(self) -> str:
         return self._model_name
 
+    def is_configured(self) -> bool:
+        return bool(self.api_key and self.api_key.strip())
+
     def generate(
         self,
         prompt: str,
@@ -774,11 +777,12 @@ class FallbackInferenceEngine(BaseInferenceEngine):
         engines: list[BaseInferenceEngine] | None = None,
     ) -> None:
         if engines is None:
-            order_env = os.getenv("LLM_FALLBACK_ORDER", "gemini,groq,openrouter")
+            order_env = os.getenv("LLM_FALLBACK_ORDER", "gemini,groq,openai,openrouter")
             order = [p.strip().lower() for p in order_env.split(",") if p.strip()]
             engine_map: dict[str, BaseInferenceEngine] = {
                 "gemini": GeminiEngine(),
                 "groq": GroqEngine(),
+                "openai": OpenAIEngine(),
                 "openrouter": OpenRouterEngine(),
             }
             self.engines = [engine_map[k] for k in order if k in engine_map]
@@ -903,12 +907,15 @@ class FallbackInferenceEngine(BaseInferenceEngine):
                     yield token
                 return
             except Exception as err:
+                if stream_started:
+                    logger.warning(
+                        f"[FallbackEngine] Stream with {engine.name} failed mid-stream: {err}. Aborting stream."
+                    )
+                    raise
                 logger.warning(
                     f"[FallbackEngine] Stream with {engine.name} failed: {err}. Cascading..."
                 )
                 errors.append(f"{engine.name}: {err}")
-                if stream_started:
-                    raise
 
         err_summary = "; ".join(errors)
         logger.error(f"[FallbackEngine] All streaming providers failed: {err_summary}")

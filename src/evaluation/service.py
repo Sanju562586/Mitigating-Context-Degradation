@@ -289,7 +289,7 @@ def _evaluate(
         full_history_by_group: dict[str, list[ConversationTurn]] = {}
 
         # Snapshot all scoped chunks for Full-Context LLM baseline
-        all_store_records = list(index_manager.metadata_store._store.values())
+        all_store_records = index_manager.metadata_store.all_records()
         if owner_id:
             all_store_records = [
                 r
@@ -321,6 +321,12 @@ def _evaluate(
             # Scoped corpus chunks for Full-Context LLM
             if case.document_id:
                 scoped_records = index_manager.metadata_store.get_by_document(case.document_id)
+                if owner_id:
+                    scoped_records = [
+                        r
+                        for r in scoped_records
+                        if (r.get("metadata", {}).get("owner_id") or "default_user") == owner_id
+                    ]
             else:
                 scoped_records = all_store_records
             full_context_chunk_ids = [r["chunk_id"] for r in scoped_records]

@@ -266,7 +266,7 @@ export default function IngestionPage() {
                 </div>
               </div>
             )}
-            {toolsTab === "memory" && <CrossSessionMemory />}
+            {toolsTab === "memory" && <CrossSessionMemory userId={userId} />}
             {toolsTab === "evaluate" && (
               <EvaluationWorkbench document={selectedDoc} documentId={selectedDocId} />
             )}

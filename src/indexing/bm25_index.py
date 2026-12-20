@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import pickle
 import re
 import sqlite3
@@ -40,7 +41,7 @@ class SQLiteFTS5Index:
 
     def _init_db(self) -> None:
         try:
-            with self._get_connection() as conn:
+            with contextlib.closing(self._get_connection()) as conn:
                 conn.execute(
                     """
                     CREATE VIRTUAL TABLE IF NOT EXISTS chunks_fts USING fts5(
@@ -65,7 +66,7 @@ class SQLiteFTS5Index:
             )
             rows.append((chunk_id, str(chunk.document_id), chunk.content))
         try:
-            with self._get_connection() as conn:
+            with contextlib.closing(self._get_connection()) as conn:
                 conn.executemany(
                     "INSERT INTO chunks_fts(chunk_id, doc_id, content) VALUES (?, ?, ?);",
                     rows,
@@ -81,9 +82,9 @@ class SQLiteFTS5Index:
         valid_words = [w for w in cleaned_words if len(w) >= 2]
         if not valid_words:
             return []
-        fts_query = " OR ".join(valid_words)
+        fts_query = " OR ".join(f'"{w}"' for w in valid_words)
         try:
-            with self._get_connection() as conn:
+            with contextlib.closing(self._get_connection()) as conn:
                 if doc_id:
                     cursor = conn.execute(
                         """
@@ -110,7 +111,7 @@ class SQLiteFTS5Index:
 
     def remove_document(self, doc_id: str) -> None:
         try:
-            with self._get_connection() as conn:
+            with contextlib.closing(self._get_connection()) as conn:
                 conn.execute("DELETE FROM chunks_fts WHERE doc_id = ?;", (str(doc_id),))
                 conn.commit()
         except Exception:
@@ -118,7 +119,7 @@ class SQLiteFTS5Index:
 
     def clear(self) -> None:
         try:
-            with self._get_connection() as conn:
+            with contextlib.closing(self._get_connection()) as conn:
                 conn.execute("DELETE FROM chunks_fts;")
                 conn.commit()
         except Exception:
@@ -184,11 +185,14 @@ class BM25Index:
         Returns:
             List of (chunk_id, bm25_score) sorted descending by relevance.
         """
-        # If doc_id filter is requested, leverage C-native SQLite FTS5 for instant pre-filtering
+        allowed_chunks: set[str] | None = None
         if doc_id:
             fts_results = self.fts5.search(query, top_k=top_k, doc_id=doc_id)
             if fts_results:
                 return fts_results
+            allowed_chunks = set(self._doc_to_chunks.get(doc_id, []))
+            if not allowed_chunks:
+                return []
 
         if not self._bm25 or not self._chunk_ids or not query.strip():
             return []
@@ -199,7 +203,17 @@ class BM25Index:
 
         raw_scores = self._bm25.get_scores(query_tokens)
         scores = np.asarray(raw_scores, dtype=np.float32)
-        nonzero_idx = np.flatnonzero(scores > 0)
+        if allowed_chunks is not None:
+            nonzero_idx = np.array(
+                [
+                    i
+                    for i, cid in enumerate(self._chunk_ids)
+                    if cid in allowed_chunks and scores[i] > 0
+                ],
+                dtype=np.int64,
+            )
+        else:
+            nonzero_idx = np.flatnonzero(scores > 0)
         if len(nonzero_idx) == 0:
             return []
 

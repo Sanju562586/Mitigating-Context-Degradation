@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from fastapi import APIRouter, status
+from fastapi import APIRouter, Header, status
 from pydantic import BaseModel, Field
 
 from src.query_processing.models import ConversationTurn
@@ -67,12 +67,18 @@ def rerank_candidates(payload: RerankingRequest) -> RankedContext:
     status_code=status.HTTP_200_OK,
     summary="End-to-end pipeline: Hybrid Retrieval (Module 3) -> Deep Reranking & Pruning (Module 4)",
 )
-def hybrid_retrieve_and_rerank(payload: HybridAndRerankRequest) -> RankedContext:
+def hybrid_retrieve_and_rerank(
+    payload: HybridAndRerankRequest,
+    x_user_id: str | None = Header(default=None, alias="X-User-Id"),
+) -> RankedContext:
     """Execute hybrid retrieval (dense + sparse + RRF) and immediately rerank and prune candidates."""
+    filters = dict(payload.filters or {})
+    if x_user_id and x_user_id.strip():
+        filters["owner_id"] = x_user_id.strip()
     retrieval_response = default_hybrid_retriever.retrieve(
         query=payload.query,
         conversation_history=payload.conversation_history,
-        filters=payload.filters,
+        filters=filters or None,
         top_k_fused=payload.top_k_fused,
     )
     return default_reranker.rerank_retrieval_response(

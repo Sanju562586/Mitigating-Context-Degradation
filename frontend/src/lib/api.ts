@@ -265,7 +265,7 @@ export async function fetchDocuments(sessionId?: string): Promise<DocumentMetada
 }
 
 export async function fetchDocumentById(docId: string): Promise<Document> {
-  const res = await apiFetch(`${API_BASE_URL}/api/ingest/documents/${docId}`, { cache: "no-store" });
+  const res = await apiFetch(`${API_BASE_URL}/api/ingest/documents/${encodeURIComponent(docId)}`, { cache: "no-store" });
   if (!res.ok) {
     throw new Error(`Failed to fetch document ${docId}`);
   }
@@ -273,7 +273,7 @@ export async function fetchDocumentById(docId: string): Promise<Document> {
 }
 
 export async function deleteDocumentById(docId: string): Promise<void> {
-  const res = await apiFetch(`${API_BASE_URL}/api/ingest/documents/${docId}`, {
+  const res = await apiFetch(`${API_BASE_URL}/api/ingest/documents/${encodeURIComponent(docId)}`, {
     method: "DELETE",
   });
   if (!res.ok) {
@@ -495,24 +495,33 @@ export async function streamQuestionComparison(
 
       if (!eventDataStr) continue;
 
+      let parsed: Record<string, unknown>;
       try {
-        const parsed = JSON.parse(eventDataStr);
-        if (eventType === "stage") callbacks?.onStage?.(parsed.stage, parsed.message);
-        else if (eventType === "provider") callbacks?.onProvider?.(parsed.model, parsed.provider);
-        else if (eventType === "sufficiency") callbacks?.onSufficiency?.(parsed);
-        else if (eventType === "abstention") callbacks?.onAbstention?.(parsed);
-        else if (eventType === "token") callbacks?.onToken?.(parsed.token);
-        else if (eventType === "grounding") callbacks?.onGrounding?.(parsed);
-        else if (eventType === "naive") callbacks?.onNaive?.(parsed);
-        else if (eventType === "context") callbacks?.onContext?.(parsed);
-        else if (eventType === "done") callbacks?.onDone?.(parsed);
-        else if (eventType === "error") {
-          const errMsg = parsed.error || "Streaming error";
-          callbacks?.onError?.(errMsg);
-          throw new Error(errMsg);
-        }
+        parsed = JSON.parse(eventDataStr);
       } catch {
         // Skip unparseable malformed frames
+        continue;
+      }
+
+      if (eventType === "stage") callbacks?.onStage?.(String(parsed.stage ?? ""), String(parsed.message ?? ""));
+      else if (eventType === "provider") callbacks?.onProvider?.(String(parsed.model ?? ""), String(parsed.provider ?? ""));
+      else if (eventType === "sufficiency") callbacks?.onSufficiency?.(parsed as unknown as SufficiencyAssessment);
+      else if (eventType === "abstention") callbacks?.onAbstention?.(parsed as unknown as { answer: string; reason?: string });
+      else if (eventType === "token") callbacks?.onToken?.(String(parsed.token ?? ""));
+      else if (eventType === "grounding") callbacks?.onGrounding?.(parsed as unknown as GroundingReport);
+      else if (eventType === "naive") callbacks?.onNaive?.(parsed as unknown as NaiveGenerationResponse);
+      else if (eventType === "context") callbacks?.onContext?.(parsed as unknown as CompactedEvidence[]);
+      else if (eventType === "done") callbacks?.onDone?.(parsed as unknown as {
+        model: string;
+        provider: string;
+        citations: string[];
+        latency_ms: number;
+        metrics_comparison: Record<string, string | number | null>;
+      });
+      else if (eventType === "error") {
+        const errMsg = String(parsed.error || "Streaming error");
+        callbacks?.onError?.(errMsg);
+        throw new Error(errMsg);
       }
     }
   }
@@ -641,7 +650,7 @@ export async function createSession(title: string, activeDocumentIds: string[] =
 }
 
 export async function fetchSessionDetails(sessionId: string): Promise<SessionDetailsResponse> {
-  const res = await apiFetch(`${API_BASE_URL}/api/memory/sessions/${sessionId}`, { cache: "no-store" });
+  const res = await apiFetch(`${API_BASE_URL}/api/memory/sessions/${encodeURIComponent(sessionId)}`, { cache: "no-store" });
   if (!res.ok) throw new Error(`Failed to fetch session ${sessionId}`);
   return res.json();
 }
@@ -650,7 +659,7 @@ export async function updateSessionPermissions(
   sessionId: string,
   permissions: MemoryPermissions
 ): Promise<MemoryPermissions> {
-  const res = await apiFetch(`${API_BASE_URL}/api/memory/sessions/${sessionId}/permissions`, {
+  const res = await apiFetch(`${API_BASE_URL}/api/memory/sessions/${encodeURIComponent(sessionId)}/permissions`, {
     method: "PUT",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(permissions),
@@ -660,7 +669,7 @@ export async function updateSessionPermissions(
 }
 
 export async function clearSessionMemory(sessionId: string): Promise<void> {
-  const res = await apiFetch(`${API_BASE_URL}/api/memory/sessions/${sessionId}/clear`, {
+  const res = await apiFetch(`${API_BASE_URL}/api/memory/sessions/${encodeURIComponent(sessionId)}/clear`, {
     method: "POST",
   });
   if (!res.ok) throw new Error("Failed to clear session memory");
@@ -692,7 +701,7 @@ export async function captureWebContent(payload: {
 }
 
 export async function exportSessionMemoryMarkdown(sessionId: string): Promise<string> {
-  const res = await apiFetch(`${API_BASE_URL}/api/memory/sessions/${sessionId}/export?format=markdown`);
+  const res = await apiFetch(`${API_BASE_URL}/api/memory/sessions/${encodeURIComponent(sessionId)}/export?format=markdown`);
   if (!res.ok) throw new Error("Failed to export memory");
   return res.text();
 }

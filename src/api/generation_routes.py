@@ -20,6 +20,7 @@ from src.generation.models import (
     ComparisonResponse,
     GenerationRequest,
     GenerationResponse,
+    GroundingReport,
     NaiveGenerationResponse,
 )
 from src.memory.models import EpisodicMemoryItem, Session
@@ -239,6 +240,7 @@ def stream_grounded_answer(payload: GenerationRequest) -> StreamingResponse:
         temperature=payload.temperature,
         max_tokens=payload.max_tokens,
         provider=payload.provider,
+        model_name=payload.model_name,
     )
     return StreamingResponse(generator, media_type="text/event-stream")
 
@@ -499,6 +501,7 @@ def stream_compare_pipeline(
                 conversation_history=payload.conversation_history,
                 filters=scoped_filters,
                 top_k_fused=payload.top_k_fused,
+                enable_hyde=payload.enable_hyde,
                 use_cache=payload.use_cache,
             )
 
@@ -508,6 +511,7 @@ def stream_compare_pipeline(
                 response=retrieval_res,
                 threshold=payload.rerank_threshold,
                 top_n=payload.rerank_top_n,
+                adaptive_pruning=payload.adaptive_pruning,
             )
 
             # Memory context if applicable (computed before chunk compaction to respect combined budget)
@@ -591,16 +595,30 @@ def stream_compare_pipeline(
 
             full_grounded_answer = "".join(grounded_answer_chunks)
 
-            # Stage 6: Post-generation NLI Verification
+            # Stage 6: Post-generation NLI Verification (skip on truthful abstention)
             yield f"event: stage\ndata: {json.dumps({'stage': 'verification', 'message': 'Verifying grounded claims with sentence-level NLI...'})}\n\n"
-            grounding_report = default_grounded_generator.verifier.verify_answer(
-                answer=full_grounded_answer,
-                context=compacted_context,
-                tolerance=payload.hallucination_threshold,
-            )
-            citations = default_grounded_generator.verifier.extract_citations(
-                full_grounded_answer
-            )
+            if not sufficiency.is_sufficient:
+                grounding_report = GroundingReport(
+                    faithfulness_score=1.0,
+                    hallucination_detected=False,
+                    total_claims=0,
+                    entailed_claims_count=0,
+                    neutral_claims_count=0,
+                    contradicted_claims_count=0,
+                    claims=[],
+                    verified_citations=[],
+                    unverified_citations=[],
+                )
+                citations = []
+            else:
+                grounding_report = default_grounded_generator.verifier.verify_answer(
+                    answer=full_grounded_answer,
+                    context=compacted_context,
+                    tolerance=payload.hallucination_threshold,
+                )
+                citations = default_grounded_generator.verifier.extract_citations(
+                    full_grounded_answer
+                )
             yield f"event: grounding\ndata: {json.dumps(grounding_report.model_dump())}\n\n"
 
             # Stage 7: Naive Baseline LLM Generation
@@ -665,7 +683,6 @@ def stream_compare_pipeline(
             "Cache-Control": "no-cache",
             "Connection": "keep-alive",
             "X-Accel-Buffering": "no",
-            "Access-Control-Allow-Origin": "*",
         },
     )
 

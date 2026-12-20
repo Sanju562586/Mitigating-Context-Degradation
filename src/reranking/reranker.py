@@ -105,7 +105,7 @@ class CrossEncoderReranker:
             threshold: Hard cutoff threshold tau (default 0.15).
             top_n: Maximum number of retained chunks (default 20).
             normalization: Score calibration function ('sigmoid' or 'min_max').
-            score_margin: Relative cutoff factor (keep candidates with score >= top_score * margin).
+            score_margin: Additive cutoff margin (keep candidates with score >= top_score - margin).
             max_cross_encoder_candidates: Max top RRF candidates to evaluate through cross-encoder.
             adaptive_pruning: Dynamically restrict evaluated pool to top 8-10 candidates if score separation is high.
             blend_with_initial: Linearly interpolate cross-encoder confidence with initial retrieval consensus rank.

@@ -417,6 +417,8 @@ def post_inference_sync(
         query=payload.query,
         answer=payload.answer,
         intent=payload.intent,
+        verified_facts=payload.verified_facts or None,
+        citations=payload.citations or None,
         referenced_doc_ids=payload.referenced_doc_ids,
         tags=payload.tags,
         user_id=owner_id,

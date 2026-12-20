@@ -29,7 +29,7 @@ def retrieve_hybrid(
     """
     filters = dict(payload.filters or {})
     if x_user_id and x_user_id.strip():
-        filters.setdefault("owner_id", x_user_id.strip())
+        filters["owner_id"] = x_user_id.strip()
     return default_hybrid_retriever.retrieve(
         query=payload.query,
         conversation_history=payload.conversation_history,
@@ -72,7 +72,7 @@ def clear_retrieval_cache() -> dict[str, Any]:
 )
 def get_retrieval_status() -> dict[str, Any]:
     """Retrieve retrieval status and shared index counts."""
-    chunks = len(default_hybrid_retriever.index_manager.metadata_store._store)
+    chunks = default_hybrid_retriever.index_manager.metadata_store.total_chunks
     return {
         "status": "ready",
         "module": "Hybrid Retrieval & RRF",

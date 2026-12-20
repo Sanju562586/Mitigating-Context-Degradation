@@ -354,13 +354,6 @@ class ExternalMemoryStore:
         """Delete a session, its permissions, episodic turns, and summaries."""
         mems = self.list_session_memories(session_id)
         sums = self.list_session_summaries(session_id)
-        with self._lock:
-            for m in mems:
-                self._memory_vectors.pop(m.memory_id, None)
-            for s in sums:
-                self._summary_vectors.pop(s.summary_id, None)
-        self._save_vector_cache()
-
         with self.engine.begin() as conn:
             conn.execute(
                 delete(self._permissions_tbl).where(
@@ -382,7 +375,16 @@ class ExternalMemoryStore:
                     self._sessions_tbl.c.session_id == session_id
                 )
             )
-            return res.rowcount > 0
+            deleted = res.rowcount > 0
+
+        if deleted:
+            with self._lock:
+                for m in mems:
+                    self._memory_vectors.pop(m.memory_id, None)
+                for s in sums:
+                    self._summary_vectors.pop(s.summary_id, None)
+            self._save_vector_cache()
+        return deleted
 
     @staticmethod
     def _row_to_session(row: Any) -> Session:
@@ -483,6 +485,14 @@ class ExternalMemoryStore:
             "metadata_json": json.dumps(item.metadata),
         }
         with self.engine.begin() as conn:
+            exists = (
+                conn.execute(
+                    select(self._memories_tbl.c.memory_id).where(
+                        self._memories_tbl.c.memory_id == item.memory_id
+                    )
+                ).first()
+                is not None
+            )
             self._upsert(
                 conn,
                 self._memories_tbl,
@@ -500,14 +510,15 @@ class ExternalMemoryStore:
                     "metadata_json",
                 ],
             )
-            conn.execute(
-                update(self._sessions_tbl)
-                .where(self._sessions_tbl.c.session_id == item.session_id)
-                .values(
-                    turn_count=self._sessions_tbl.c.turn_count + 1,
-                    updated_at=item.timestamp,
+            if not exists:
+                conn.execute(
+                    update(self._sessions_tbl)
+                    .where(self._sessions_tbl.c.session_id == item.session_id)
+                    .values(
+                        turn_count=self._sessions_tbl.c.turn_count + 1,
+                        updated_at=item.timestamp,
+                    )
                 )
-            )
 
         text_to_embed = self._build_memory_embedding_text(item)
         try:
@@ -548,28 +559,49 @@ class ExternalMemoryStore:
 
     def delete_memory_item(self, memory_id: str) -> bool:
         """Delete an individual memory item and remove it from FAISS vector index."""
-        with self._lock:
-            self._memory_vectors.pop(memory_id, None)
-        self._save_vector_cache()
         with self.engine.begin() as conn:
+            row = (
+                conn.execute(
+                    select(self._memories_tbl.c.session_id).where(
+                        self._memories_tbl.c.memory_id == memory_id
+                    )
+                )
+                .mappings()
+                .first()
+            )
             res = conn.execute(
                 delete(self._memories_tbl).where(
                     self._memories_tbl.c.memory_id == memory_id
                 )
             )
-            return res.rowcount > 0
+            deleted = res.rowcount > 0
+            if deleted and row:
+                sess = (
+                    conn.execute(
+                        select(self._sessions_tbl.c.turn_count).where(
+                            self._sessions_tbl.c.session_id == row["session_id"]
+                        )
+                    )
+                    .mappings()
+                    .first()
+                )
+                if sess:
+                    new_count = max(0, int(sess["turn_count"]) - 1)
+                    conn.execute(
+                        update(self._sessions_tbl)
+                        .where(self._sessions_tbl.c.session_id == row["session_id"])
+                        .values(turn_count=new_count)
+                    )
+        if deleted:
+            with self._lock:
+                self._memory_vectors.pop(memory_id, None)
+            self._save_vector_cache()
+        return deleted
 
     def clear_session_memories(self, session_id: str) -> int:
         """Clear all episodic memories and summaries for a specific session."""
         mems = self.list_session_memories(session_id)
         sums = self.list_session_summaries(session_id)
-        with self._lock:
-            for m in mems:
-                self._memory_vectors.pop(m.memory_id, None)
-            for s in sums:
-                self._summary_vectors.pop(s.summary_id, None)
-        self._save_vector_cache()
-
         with self.engine.begin() as conn:
             conn.execute(
                 delete(self._summaries_tbl).where(
@@ -586,7 +618,15 @@ class ExternalMemoryStore:
                 .where(self._sessions_tbl.c.session_id == session_id)
                 .values(turn_count=0, summary=None)
             )
-            return res.rowcount
+            cleared = res.rowcount
+
+        with self._lock:
+            for m in mems:
+                self._memory_vectors.pop(m.memory_id, None)
+            for s in sums:
+                self._summary_vectors.pop(s.summary_id, None)
+        self._save_vector_cache()
+        return cleared
 
     @staticmethod
     def _row_to_memory_item(row: Any) -> EpisodicMemoryItem:
@@ -723,11 +763,14 @@ class ExternalMemoryStore:
                             if mid in candidates_by_id:
                                 faiss_scores[mid] = float(dist)
 
+            with self._lock:
+                mem_vecs_snapshot = dict(self._memory_vectors)
+
             for item in all_candidates:
                 if item.memory_id in faiss_scores:
                     sim = faiss_scores[item.memory_id]
-                elif item.memory_id in self._memory_vectors:
-                    sim = float(np.dot(query_vec, self._memory_vectors[item.memory_id]))
+                elif item.memory_id in mem_vecs_snapshot:
+                    sim = float(np.dot(query_vec, mem_vecs_snapshot[item.memory_id]))
                 else:
                     sim = self._compute_token_overlap(
                         query, item.query + " " + item.answer
@@ -786,9 +829,11 @@ class ExternalMemoryStore:
         scored: list[tuple[HierarchicalSummary, float]] = []
         try:
             query_vec = self.embedding_engine.embed_query(query, use_cache=use_cache)
+            with self._lock:
+                sum_vecs_snapshot = dict(self._summary_vectors)
             for s in all_summaries:
-                if s.summary_id in self._summary_vectors:
-                    vec = self._summary_vectors[s.summary_id]
+                if s.summary_id in sum_vecs_snapshot:
+                    vec = sum_vecs_snapshot[s.summary_id]
                     sim = float(np.dot(query_vec, vec))
                 else:
                     sim = self._compute_token_overlap(

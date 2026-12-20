@@ -90,6 +90,11 @@ class GroundedGenerator:
             abstention_text = sufficiency.abstention_message or (
                 f"The available documents do not contain sufficient evidence to verify {sufficiency.topic}."
             )
+            resolved_engine = (
+                EngineFactory.create_engine(provider, model_name=model_name)
+                if (provider or model_name)
+                else self.engine
+            )
             empty_report = GroundingReport(
                 faithfulness_score=1.0,
                 hallucination_detected=False,
@@ -110,7 +115,7 @@ class GroundedGenerator:
                 grounding_report=empty_report,
                 citations=[],
                 latency_ms=latency_ms,
-                model_name=self.engine.model_name,
+                model_name=resolved_engine.model_name,
                 input_tokens=0,
             )
 
@@ -186,6 +191,7 @@ class GroundedGenerator:
         temperature: float = 0.0,
         max_tokens: int = 1024,
         provider: str | None = None,
+        model_name: str | None = None,
         memory_context: str | None = None,
     ) -> Iterator[str]:
         """Stream real-time tokens and guardrail telemetry via Server-Sent Events (SSE)."""
@@ -220,7 +226,11 @@ class GroundedGenerator:
         )
 
         # 3. Token Streaming
-        engine = EngineFactory.create_engine(provider) if provider else self.engine
+        engine = (
+            EngineFactory.create_engine(provider, model_name=model_name)
+            if (provider or model_name)
+            else self.engine
+        )
         accumulated_chunks: list[str] = []
 
         yield f"event: start\ndata: {json.dumps({'model': engine.model_name})}\n\n"

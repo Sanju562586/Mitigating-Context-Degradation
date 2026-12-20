@@ -5,6 +5,7 @@ from __future__ import annotations
 import concurrent.futures
 import json
 import re
+import threading
 import time
 from typing import Any
 
@@ -60,6 +61,7 @@ class HybridRetriever:
         )
         # Bounded semantic query cache for near-instant paraphrased query hits (cos sim >= 0.96)
         self._semantic_cache: list[dict[str, Any]] = []
+        self._semantic_cache_lock = threading.RLock()
         self._semantic_hits = 0
         # Reusable thread pool for parallel dense and sparse retrieval
         self._executor = concurrent.futures.ThreadPoolExecutor(max_workers=4)
@@ -68,7 +70,8 @@ class HybridRetriever:
     def invalidate_cache(self) -> None:
         """Invalidate retrieval and query-embedding caches when documents change."""
         self.result_cache.invalidate()
-        self._semantic_cache.clear()
+        with self._semantic_cache_lock:
+            self._semantic_cache.clear()
         try:
             self.index_manager.embedding_engine.invalidate_cache()
         except Exception:
@@ -187,6 +190,8 @@ class HybridRetriever:
         history_key = [
             turn.model_dump(mode="json") for turn in (conversation_history or [])
         ]
+        req_dense_weight = dense_weight
+        req_sparse_weight = sparse_weight
         cache_payload = {
             "query": " ".join(query.split()).casefold(),
             "history": history_key,
@@ -195,8 +200,9 @@ class HybridRetriever:
             "top_k_sparse": top_k_sparse,
             "top_k_fused": top_k_fused,
             "rrf_k": rrf_k,
-            "dense_weight": dense_weight,
-            "sparse_weight": sparse_weight,
+            "dense_weight": req_dense_weight,
+            "sparse_weight": req_sparse_weight,
+            "enable_hyde": enable_hyde,
             "index_revision": self.index_manager.revision,
         }
         cache_key = json.dumps(cache_payload, sort_keys=True, default=str)
@@ -212,35 +218,41 @@ class HybridRetriever:
 
         # Fast Semantic Query Cache Check for single-turn standalone queries (similarity >= 0.96)
         query_vec: np.ndarray | None = None
-        if use_cache and not conversation_history and self._semantic_cache:
-            try:
-                query_vec = self.dense_retriever.embedding_engine.embed_query(
-                    query, use_cache=use_cache
-                )
-                norm_q = np.linalg.norm(query_vec)
-                if norm_q > 0:
-                    for entry in reversed(self._semantic_cache):
-                        if (
-                            entry["revision"] == self.index_manager.revision
-                            and entry["filters"] == (filters or {})
-                            and entry["top_k_fused"] >= top_k_fused
-                            and entry.get("dense_weight") == dense_weight
-                            and entry.get("sparse_weight") == sparse_weight
-                        ):
-                            sim = float(np.dot(query_vec, entry["vec"]))
-                            if sim >= 0.96:
-                                self._semantic_hits += 1
-                                hit = entry["response"].model_copy(deep=True)
-                                hit.cache_hit = True
-                                if len(hit.candidates) > top_k_fused:
-                                    hit.candidates = hit.candidates[:top_k_fused]
-                                    hit.total_candidates = len(hit.candidates)
-                                hit.execution_time_ms = round(
-                                    (time.perf_counter() - start_time) * 1000, 2
-                                )
-                                return hit
-            except Exception:
-                pass
+        if use_cache and not conversation_history:
+            with self._semantic_cache_lock:
+                semantic_snapshot = list(self._semantic_cache)
+            if semantic_snapshot:
+                try:
+                    query_vec = self.dense_retriever.embedding_engine.embed_query(
+                        query, use_cache=use_cache
+                    )
+                    norm_q = np.linalg.norm(query_vec)
+                    if norm_q > 0:
+                        for entry in reversed(semantic_snapshot):
+                            if (
+                                entry["revision"] == self.index_manager.revision
+                                and entry["filters"] == (filters or {})
+                                and entry["top_k_fused"] >= top_k_fused
+                                and entry.get("dense_weight") == req_dense_weight
+                                and entry.get("sparse_weight") == req_sparse_weight
+                                and entry.get("enable_hyde", False) == enable_hyde
+                                and entry.get("rrf_k", 60) == rrf_k
+                            ):
+                                sim = float(np.dot(query_vec, entry["vec"]))
+                                if sim >= 0.96:
+                                    with self._semantic_cache_lock:
+                                        self._semantic_hits += 1
+                                    hit = entry["response"].model_copy(deep=True)
+                                    hit.cache_hit = True
+                                    if len(hit.candidates) > top_k_fused:
+                                        hit.candidates = hit.candidates[:top_k_fused]
+                                        hit.total_candidates = len(hit.candidates)
+                                    hit.execution_time_ms = round(
+                                        (time.perf_counter() - start_time) * 1000, 2
+                                    )
+                                    return hit
+                except Exception:
+                    pass
 
         # Stage 1: Query Processing Pre-Flight
         processed_query = self.query_processor.process(
@@ -422,20 +434,23 @@ class HybridRetriever:
                         query_vec = self.dense_retriever.embedding_engine.embed_query(
                             query, use_cache=True
                         )
-                    if len(self._semantic_cache) >= 256:
-                        self._semantic_cache.pop(0)
-                    self._semantic_cache.append(
-                        {
-                            "vec": query_vec,
-                            "query": query,
-                            "response": response.model_copy(deep=True),
-                            "revision": self.index_manager.revision,
-                            "filters": filters or {},
-                            "top_k_fused": top_k_fused,
-                            "dense_weight": dense_weight,
-                            "sparse_weight": sparse_weight,
-                        }
-                    )
+                    with self._semantic_cache_lock:
+                        if len(self._semantic_cache) >= 256:
+                            self._semantic_cache.pop(0)
+                        self._semantic_cache.append(
+                            {
+                                "vec": query_vec,
+                                "query": query,
+                                "response": response.model_copy(deep=True),
+                                "revision": self.index_manager.revision,
+                                "filters": filters or {},
+                                "top_k_fused": top_k_fused,
+                                "dense_weight": req_dense_weight,
+                                "sparse_weight": req_sparse_weight,
+                                "enable_hyde": enable_hyde,
+                                "rrf_k": rrf_k,
+                            }
+                        )
                 except Exception:
                     pass
 

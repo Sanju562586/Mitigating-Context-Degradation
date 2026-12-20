@@ -66,12 +66,12 @@ def matches_metadata_filters(record: dict[str, Any], filters: dict[str, Any] | N
         elif norm_key in ("section", "section_title"):
             val = val or section or chunk_meta.get("section_titles")
         elif norm_key in ("page", "page_number", "page_numbers"):
-            val = (
-                val
-                or chunk_meta.get("page")
-                or chunk_meta.get("page_number")
-                or chunk_meta.get("page_numbers")
-            )
+            if val is None:
+                val = chunk_meta.get("page")
+            if val is None:
+                val = chunk_meta.get("page_number")
+            if val is None:
+                val = chunk_meta.get("page_numbers")
         elif norm_key in ("document_type", "doc_type", "file_type"):
             val = (
                 val
@@ -150,10 +150,8 @@ def matches_metadata_filters(record: dict[str, Any], filters: dict[str, Any] | N
                 record.get("file_type", "") or chunk_meta.get("file_type", "")
             ).strip().lower()
             if (
-                target_str in norm_doc_type
-                or norm_doc_type in target_str
-                or target_str in norm_file_type
-                or norm_file_type in target_str
+                (norm_doc_type and (target_str in norm_doc_type or norm_doc_type in target_str))
+                or (norm_file_type and (target_str in norm_file_type or norm_file_type in target_str))
             ):
                 continue
             return False

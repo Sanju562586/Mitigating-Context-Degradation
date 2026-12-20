@@ -46,11 +46,11 @@ class SparseRetriever:
         if not filters:
             return self.bm25_index.search(query, top_k=top_k)
 
-        # Fast C-native pre-filtering if document_id filter is specified
+        # Fast C-native pre-filtering if a single document_id filter is specified
         target_doc_id = filters.get("document_id") or filters.get("doc_id")
-        if target_doc_id:
+        if target_doc_id and isinstance(target_doc_id, str):
             pre_filtered = self.bm25_index.search(
-                query, top_k=top_k, doc_id=str(target_doc_id)
+                query, top_k=top_k, doc_id=target_doc_id
             )
             if pre_filtered:
                 # Double-check remaining filters if any
@@ -95,7 +95,12 @@ class SparseRetriever:
         # fallback directly to the document's chunks to guarantee retrieval for the target document
         target_doc_id = filters.get("document_id") or filters.get("doc_id")
         if not filtered_results and target_doc_id:
-            doc_chunks = self.metadata_store.get_by_document(str(target_doc_id))
+            if isinstance(target_doc_id, (list, tuple, set)):
+                doc_chunks = []
+                for did in target_doc_id:
+                    doc_chunks.extend(self.metadata_store.get_by_document(str(did)))
+            else:
+                doc_chunks = self.metadata_store.get_by_document(str(target_doc_id))
             for record in doc_chunks[:top_k]:
                 if self._matches_filters(record, filters):
                     filtered_results.append((record["chunk_id"], 0.1))

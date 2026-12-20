@@ -27,6 +27,29 @@ document.addEventListener("DOMContentLoaded", async () => {
     statusBadge.className = "badge offline";
   }
 
+  let currentPermissions = {
+    read_enabled: true,
+    write_enabled: true,
+    auto_summarize: true,
+    max_injected_memories: 3,
+    max_injected_tokens: 250,
+  };
+
+  async function loadSessionPermissions(sessionId) {
+    if (!sessionId) return;
+    try {
+      const permRes = await fetch(`${API_BASE_URL}/api/memory/sessions/${encodeURIComponent(sessionId)}/permissions`);
+      if (permRes.ok) {
+        const perms = await permRes.json();
+        currentPermissions = { ...currentPermissions, ...perms };
+        readToggle.checked = Boolean(currentPermissions.read_enabled);
+        writeToggle.checked = Boolean(currentPermissions.write_enabled);
+      }
+    } catch (err) {
+      console.warn("Could not fetch session permissions:", err);
+    }
+  }
+
   // Load active sessions
   try {
     const sessionsRes = await fetch(`${API_BASE_URL}/api/memory/sessions`);
@@ -42,11 +65,16 @@ document.addEventListener("DOMContentLoaded", async () => {
           opt.textContent = `${s.title} (${s.turn_count} turns)`;
           sessionSelect.appendChild(opt);
         });
+        await loadSessionPermissions(sessions[0].session_id);
       }
     }
   } catch (err) {
     console.error("Could not fetch sessions:", err);
   }
+
+  sessionSelect.addEventListener("change", () => {
+    void loadSessionPermissions(sessionSelect.value);
+  });
 
   // Query active tab and selection
   try {
@@ -113,15 +141,19 @@ document.addEventListener("DOMContentLoaded", async () => {
     if (!sessionId) return;
 
     try {
-      await fetch(`${API_BASE_URL}/api/memory/sessions/${sessionId}/permissions`, {
+      const updated = {
+        ...currentPermissions,
+        read_enabled: readToggle.checked,
+        write_enabled: writeToggle.checked,
+      };
+      const res = await fetch(`${API_BASE_URL}/api/memory/sessions/${encodeURIComponent(sessionId)}/permissions`, {
         method: "PUT",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          read_enabled: readToggle.checked,
-          write_enabled: writeToggle.checked,
-          auto_summarize: true,
-        }),
+        body: JSON.stringify(updated),
       });
+      if (res.ok) {
+        currentPermissions = { ...currentPermissions, ...(await res.json()) };
+      }
     } catch (err) {
       console.warn("Failed to update permissions:", err);
     }

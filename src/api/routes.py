@@ -27,8 +27,8 @@ router = APIRouter(prefix="/api/ingest", tags=["Ingestion"])
 
 def _attach_session_scope(
     doc: Document, owner_id: str, session_id: str | None
-) -> None:
-    """Namespace document & chunks by owner_id and optionally bind to a session."""
+) -> str | None:
+    """Namespace document & chunks by owner_id and validate optional session scope."""
     DocumentStore.assign_owner(doc, owner_id)
     if session_id:
         session = default_session_registry.get_session(session_id)
@@ -40,11 +40,20 @@ def _attach_session_scope(
         doc.metadata.extra["session_id"] = session_id
         for chunk in doc.chunks:
             chunk.metadata["session_id"] = session_id
-        if doc.id not in session.active_document_ids:
-            default_session_registry.update_session(
-                session_id=session_id,
-                active_document_ids=[*session.active_document_ids, doc.id],
-            )
+        return session_id
+    return None
+
+
+def _register_doc_in_session(doc_id: str, session_id: str | None) -> None:
+    """Attach a successfully indexed document ID to its target session."""
+    if not session_id:
+        return
+    session = default_session_registry.get_session(session_id)
+    if session and doc_id not in session.active_document_ids:
+        default_session_registry.update_session(
+            session_id=session_id,
+            active_document_ids=[*session.active_document_ids, doc_id],
+        )
 
 
 class RawTextInput(BaseModel):
@@ -109,7 +118,9 @@ async def upload_document(
             file_size_bytes=len(content_bytes),
             document_type=document_type,
         )
-        _attach_session_scope(doc, owner_id=owner_id, session_id=session_id)
+        scoped_session_id = _attach_session_scope(
+            doc, owner_id=owner_id, session_id=session_id
+        )
 
         # Index chunks: Sentence-Transformers L2 embeddings -> FAISS + BM25 + Metadata Store
         idx_res = await asyncio.to_thread(
@@ -117,6 +128,7 @@ async def upload_document(
             doc,
         )
         default_store.add(doc)
+        _register_doc_in_session(doc.id, scoped_session_id)
 
         return IngestResponse(
             success=True,
@@ -167,9 +179,12 @@ def ingest_text(
             file_size_bytes=len(content_bytes),
             document_type=payload.document_type,
         )
-        _attach_session_scope(doc, owner_id=owner_id, session_id=payload.session_id)
+        scoped_session_id = _attach_session_scope(
+            doc, owner_id=owner_id, session_id=payload.session_id
+        )
         idx_res = default_index_manager.index_document(doc)
         default_store.add(doc)
+        _register_doc_in_session(doc.id, scoped_session_id)
 
         return IngestResponse(
             success=True,
@@ -179,6 +194,11 @@ def ingest_text(
         )
     except HTTPException:
         raise
+    except UnsupportedFormatError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_415_UNSUPPORTED_MEDIA_TYPE,
+            detail=str(exc),
+        ) from exc
     except Exception as exc:
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
