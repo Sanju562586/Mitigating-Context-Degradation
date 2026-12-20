@@ -47,16 +47,20 @@ class CrossEncoderReranker:
     def __init__(
         self,
         engine: CrossEncoderEngine | None = None,
-        default_threshold: float = 0.15,
+        default_threshold: float = 0.0,
         default_top_n: int = 20,
-        max_cross_encoder_candidates: int = 20,
+        max_cross_encoder_candidates: int = 40,
         default_score_margin: float | None = None,
+        default_blend_with_initial: bool = True,
+        default_blend_alpha: float = 0.65,
     ) -> None:
         self.engine = engine or default_cross_encoder_engine
         self.default_threshold = default_threshold
         self.default_top_n = default_top_n
         self.max_cross_encoder_candidates = max_cross_encoder_candidates
         self.default_score_margin = default_score_margin
+        self.default_blend_with_initial = default_blend_with_initial
+        self.default_blend_alpha = default_blend_alpha
 
     @staticmethod
     def sigmoid(logits: np.ndarray) -> np.ndarray:
@@ -94,18 +98,22 @@ class CrossEncoderReranker:
         score_margin: float | None = None,
         max_cross_encoder_candidates: int | None = None,
         adaptive_pruning: bool = False,
+        blend_with_initial: bool | None = None,
+        blend_alpha: float | None = None,
     ) -> RankedContext:
-        """Score, calibrate, and aggressively prune candidates into a high-precision RankedContext.
+        """Score, calibrate, and optionally prune candidates into a RankedContext.
 
         Args:
             query: Search query string.
-            candidates: Retrieved candidates from Module 3 (e.g. Top-20 RRF pool).
-            threshold: Hard cutoff threshold tau (default 0.15).
+            candidates: Retrieved candidates from Module 3 (e.g. Top-40 RRF pool).
+            threshold: Hard cutoff threshold tau (default 0.0; decoupled from generation pruning).
             top_n: Maximum number of retained chunks (default 20).
             normalization: Score calibration function ('sigmoid' or 'min_max').
-            score_margin: Relative cutoff factor (keep candidates with score >= top_score * margin).
+            score_margin: Additive cutoff margin (keep candidates with score >= top_score - margin).
             max_cross_encoder_candidates: Max top RRF candidates to evaluate through cross-encoder.
             adaptive_pruning: Dynamically restrict evaluated pool to top 8-10 candidates if score separation is high.
+            blend_with_initial: Linearly interpolate cross-encoder confidence with initial retrieval consensus rank (default True).
+            blend_alpha: Interpolation weight on cross-encoder score (default 0.65).
 
         Returns:
             RankedContext containing top-N high-precision chunks and pruning telemetry.
@@ -116,6 +124,12 @@ class CrossEncoderReranker:
         margin = (
             self.default_score_margin if score_margin is None else score_margin
         )
+        use_blend = (
+            self.default_blend_with_initial
+            if blend_with_initial is None
+            else blend_with_initial
+        )
+        alpha = self.default_blend_alpha if blend_alpha is None else blend_alpha
 
         total_input = len(candidates)
         if total_input == 0:
@@ -159,16 +173,25 @@ class CrossEncoderReranker:
         # 4. Calibrate scores into probabilities s in [0, 1]
         calibrated_scores = self.calibrate(raw_logits, method=normalization)
 
+        max_init = max((c.rrf_score for c in eval_candidates), default=1.0)
+        max_init = max_init if max_init > 0 else 1.0
+
         # 5. Associate scores with initial ranks
         scored_candidates = []
         for idx, candidate in enumerate(eval_candidates):
+            ce_s = float(calibrated_scores[idx])
+            final_score = ce_s
+            if use_blend:
+                init_norm = candidate.rrf_score / max_init
+                final_score = alpha * ce_s + (1.0 - alpha) * init_norm
             scored_candidates.append(
                 {
                     "candidate": candidate,
                     "initial_rank": idx + 1,
                     "initial_score": candidate.rrf_score,
                     "raw_score": float(raw_logits[idx]),
-                    "rerank_score": float(calibrated_scores[idx]),
+                    "rerank_score": float(final_score),
+                    "ce_score": ce_s,
                 }
             )
 
@@ -241,6 +264,8 @@ class CrossEncoderReranker:
             top_n=request.top_n,
             normalization=request.normalization,
             adaptive_pruning=getattr(request, "adaptive_pruning", False),
+            blend_with_initial=request.blend_with_initial,
+            blend_alpha=request.blend_alpha,
         )
 
     def rerank_retrieval_response(
@@ -250,6 +275,8 @@ class CrossEncoderReranker:
         top_n: int | None = None,
         normalization: str = "sigmoid",
         adaptive_pruning: bool = False,
+        blend_with_initial: bool | None = None,
+        blend_alpha: float | None = None,
     ) -> RankedContext:
         """Convenience chaining Module 3 RetrievalResponse into Module 4 reranking."""
         return self.rerank(
@@ -259,6 +286,8 @@ class CrossEncoderReranker:
             top_n=top_n,
             normalization=normalization,
             adaptive_pruning=adaptive_pruning,
+            blend_with_initial=blend_with_initial,
+            blend_alpha=blend_alpha,
         )
 
 

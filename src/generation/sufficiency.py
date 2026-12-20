@@ -407,7 +407,12 @@ class EvidenceSufficiencyClassifier:
         missing_aspects: list[str] = []
 
         for term in query_terms:
-            stem = term.rstrip("s").rstrip("es")
+            if len(term) > 4 and term.endswith("es") and not term.endswith(("ees", "oes", "ies")):
+                stem = term.removesuffix("es")
+            elif len(term) > 3 and term.endswith("s") and not term.endswith("ss"):
+                stem = term.removesuffix("s")
+            else:
+                stem = term
             syns = _SEMANTIC_SYNONYMS.get(term, set()) | _SEMANTIC_SYNONYMS.get(
                 stem, set()
             )
@@ -417,8 +422,11 @@ class EvidenceSufficiencyClassifier:
                 len(stem) >= 3 and stem in combined_evidence
             ):
                 matched_aspects.append(term)
-            # 2. Semantic synonym match in evidence text
-            elif any(syn in combined_evidence for syn in syns):
+            # 2. Semantic synonym match in evidence text (word-boundary safe)
+            elif any(
+                re.search(rf"\b{re.escape(syn)}\b", combined_evidence)
+                for syn in syns
+            ):
                 matched_aspects.append(term)
             # 3. Substring match for longer words
             elif len(stem) >= 5 and any(

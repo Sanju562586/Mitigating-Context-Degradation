@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from fastapi import APIRouter, status
+from fastapi import APIRouter, Header, status
 from pydantic import BaseModel, Field
 
 from src.query_processing.models import ConversationTurn
@@ -34,10 +34,10 @@ class HybridAndRerankRequest(BaseModel):
         description="Candidate pool size to retrieve from Module 3 hybrid fusion before reranking.",
     )
     threshold: float = Field(
-        default=0.15,
+        default=0.0,
         ge=0.0,
         le=1.0,
-        description="Relevance cutoff threshold tau for candidate pruning.",
+        description="Relevance cutoff threshold tau for candidate pruning (0.0 returns full top-N).",
     )
     top_n: int = Field(
         default=20,
@@ -67,12 +67,18 @@ def rerank_candidates(payload: RerankingRequest) -> RankedContext:
     status_code=status.HTTP_200_OK,
     summary="End-to-end pipeline: Hybrid Retrieval (Module 3) -> Deep Reranking & Pruning (Module 4)",
 )
-def hybrid_retrieve_and_rerank(payload: HybridAndRerankRequest) -> RankedContext:
+def hybrid_retrieve_and_rerank(
+    payload: HybridAndRerankRequest,
+    x_user_id: str | None = Header(default=None, alias="X-User-Id"),
+) -> RankedContext:
     """Execute hybrid retrieval (dense + sparse + RRF) and immediately rerank and prune candidates."""
+    filters = dict(payload.filters or {})
+    if x_user_id and x_user_id.strip():
+        filters["owner_id"] = x_user_id.strip()
     retrieval_response = default_hybrid_retriever.retrieve(
         query=payload.query,
         conversation_history=payload.conversation_history,
-        filters=payload.filters,
+        filters=filters or None,
         top_k_fused=payload.top_k_fused,
     )
     return default_reranker.rerank_retrieval_response(

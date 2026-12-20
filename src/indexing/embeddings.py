@@ -11,7 +11,11 @@ import numpy as np
 # pyrefly: ignore [missing-import]
 from sentence_transformers import SentenceTransformer
 
-from src.cache import LruTtlCache
+from src.cache import (
+    LruTtlCache,
+    default_cache_max_size,
+    default_cache_ttl_seconds,
+)
 
 # pyrefly: ignore [missing-import]
 from src.ingestion.models import DocumentChunk
@@ -51,7 +55,8 @@ class EmbeddingEngine:
         )
         self._model: Any | None = None
         self.query_cache: LruTtlCache[str, np.ndarray] = LruTtlCache(
-            max_size=4096, ttl_seconds=600
+            max_size=max(4096, default_cache_max_size()),
+            ttl_seconds=max(600.0, default_cache_ttl_seconds()),
         )
 
     @property
@@ -131,16 +136,21 @@ class EmbeddingEngine:
         texts = [chunk.content for chunk in chunks]
         return self.embed_texts(texts, batch_size=batch_size)
 
-    def embed_query(self, query: str) -> np.ndarray:
+    def invalidate_cache(self) -> int:
+        """Invalidate cached query embeddings."""
+        return self.query_cache.invalidate()
+
+    def embed_query(self, query: str, use_cache: bool = True) -> np.ndarray:
         """Embed a single search query into an L2-normalized 1D vector."""
         if not query.strip():
             return np.zeros(self.dimension, dtype=np.float32)
 
         normalized_query = " ".join(query.split())
         cache_key = f"{self.model_name}:{normalized_query.casefold()}"
-        cached = self.query_cache.get(cache_key)
-        if cached is not None:
-            return cached.copy()
+        if use_cache:
+            cached = self.query_cache.get(cache_key)
+            if cached is not None:
+                return cached.copy()
 
         with _get_inference_context():
             vec = self.model.encode(
@@ -150,7 +160,8 @@ class EmbeddingEngine:
                 normalize_embeddings=True,
             )[0]
         vector = self.normalize_l2(np.asarray(vec, dtype=np.float32))
-        self.query_cache.set(cache_key, vector.copy())
+        if use_cache:
+            self.query_cache.set(cache_key, vector.copy())
         return vector
 
 

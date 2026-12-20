@@ -90,9 +90,10 @@ The system architecture is structured into decoupled, high-performance layers ce
   - `Metadata`: Provenance tracking including source titles, page numbers, heading paths, and offsets.
 
 ### 5. Storage Tier
-- **FAISS Index Files**: Serialized binary index files (`index_corpus.faiss`, `memory.faiss`).
-- **Metadata (JSON/DB)**: ACID-compliant SQLite (`memory.db`) with WAL mode tracking sessions, episodic turns, and document registry.
-- **Logs & Configs**: Audit logs, guardrail telemetry, and system configuration files.
+- **FAISS Index Files**: Serialized binary index files (`vector_index.faiss`, `memory.faiss`).
+- **PostgreSQL / SQLite Metadata & Memory**: SQLAlchemy-backed persistence storing sessions, permissions, episodic turns, and hierarchical summaries in PostgreSQL (`DATABASE_URL`) with automatic local SQLite fallback.
+- **Caching (`cachetools.TTLCache`)**: Bounded LRU/TTL caching for query embeddings and retrieval results, with automatic invalidation on document add/update/delete.
+- **Logs & Configs**: Audit logs, guardrail telemetry, and environment configuration (`.env.example`).
 
 ---
 
@@ -257,31 +258,47 @@ npm run dev
 
 - Open [http://localhost:3000](http://localhost:3000) in your browser.
 
+### Step 4: Docker Compose Deployment (PostgreSQL + Backend + Frontend)
+
+```bash
+cp .env.example .env
+# Add your GEMINI_API_KEY / GROQ_API_KEY / OPENAI_API_KEY to .env (optional; offline mode works without keys)
+docker compose up --build
+```
+
+- **Frontend UI:** [http://localhost:3000](http://localhost:3000)
+- **Backend API:** [http://localhost:8000/docs](http://localhost:8000/docs)
+- **PostgreSQL:** `localhost:5432` (`rag_memory`)
+
 ---
 
 ## 📡 API Reference
 
-The local API does not require user authentication. Documents and memory are available in one shared workspace to any client that can reach the backend.
+All document, session, memory, retrieval, and chat endpoints enforce strict user-level (`X-User-Id` header, defaulting to `default_user`) and session-level document isolation.
 
-### Core Pipeline & Inference
+### Core Pipeline, Chat & Providers
 
 | Method | Endpoint | Description |
 | :--- | :--- | :--- |
+| `POST` | `/api/generate/chat` | **Multi-Turn Grounded Chat:** Persistent session memory, token-budgeted context, citations, and optional Full-Context comparison. |
+| `GET` | `/api/generate/providers` | List configurable LLM providers (`gemini`, `groq`, `openai`, `openrouter`, `ollama`, `offline`) and model options. |
 | `POST` | `/api/generate/pipeline/qa` | **End-to-End QA Pipeline:** Retrieval $\to$ Rerank $\to$ Compaction $\to$ Sufficiency $\to$ Grounded Answer $\to$ Verification. |
 | `POST` | `/api/generate/answer` | Generate grounded answer or trigger truthful abstention from provided evidence. |
 | `POST` | `/api/generate/stream` | Stream real-time tokens and verification telemetry via Server-Sent Events (SSE). |
 | `GET` | `/api/generate/status` | Telemetry on active inference provider, model, and guardrail thresholds. |
 
-### Document Ingestion & Retrieval
+### Document Ingestion, Retrieval & Cache
 
 | Method | Endpoint | Description |
 | :--- | :--- | :--- |
-| `POST` | `/api/ingest/upload` | Upload and parse multi-format file (PDF, DOCX, TXT, MD, HTML). |
+| `POST` | `/api/ingest/upload` | Upload and parse multi-format file (PDF, DOCX, TXT, MD, HTML) with optional `session_id` isolation. |
 | `POST` | `/api/ingest/text` | Ingest raw structured or unstructured text content. |
-| `GET` | `/api/ingest/documents` | List all ingested documents and summary metadata. |
+| `GET` | `/api/ingest/documents` | List ingested documents scoped by `X-User-Id` and optional `session_id`. |
 | `GET` | `/api/ingest/documents/{id}` | Inspect document details and full chunk breakdown. |
-| `DELETE` | `/api/ingest/documents/{id}` | Delete document and unindex its chunks. |
+| `DELETE` | `/api/ingest/documents/{id}` | Delete document, unindex its chunks, and invalidate retrieval caches. |
 | `POST` | `/api/retrieval/hybrid` | Execute hybrid search (Dense FAISS + Sparse BM25 + RRF). |
+| `GET` | `/api/retrieval/cache/stats` | Inspect `cachetools` LRU/TTL hit rate, misses, and invalidation counts. |
+| `POST` | `/api/retrieval/cache/clear` | Explicitly invalidate query embedding and retrieval caches. |
 | `POST` | `/api/rerank` | Cross-encoder score calibration and candidate pruning. |
 | `POST` | `/api/context/compact` | Extractive sentence pruning, semantic deduplication, and lost-in-the-middle reordering. |
 
@@ -289,13 +306,13 @@ The local API does not require user authentication. Documents and memory are ava
 
 | Method | Endpoint | Description |
 | :--- | :--- | :--- |
-| `GET` | `/api/memory/sessions` | List conversational sessions in the shared workspace. |
+| `GET` | `/api/memory/sessions` | List conversational sessions scoped to `X-User-Id`. |
 | `POST` | `/api/memory/sessions` | Create a new conversational workspace session. |
 | `GET` | `/api/memory/sessions/{id}` | Get session details, chronological turns, and persistent summaries. |
 | `PATCH` | `/api/memory/sessions/{id}` | Update session title, active document scope, or archive status. |
 | `DELETE` | `/api/memory/sessions/{id}` | Permanently delete session and associated episodic vectors. |
 | `GET/PUT` | `/api/memory/sessions/{id}/permissions` | Read/write memory permissions governance. |
-| `POST` | `/api/memory/search` | Semantic vector search over past episodic memories. |
+| `POST` | `/api/memory/search` | Semantic FAISS vector search over past episodic memories. |
 | `POST` | `/api/memory/capture-web` | Ingest external web context from Browser Extension or Client. |
 | `GET` | `/api/memory/sessions/{id}/export` | Export session history as Markdown or JSON. |
 | `POST` | `/api/memory/sessions/{id}/clear` | Wipe remembered turns while keeping session metadata intact. |
@@ -304,7 +321,7 @@ The local API does not require user authentication. Documents and memory are ava
 
 ## 📊 Research Evaluation
 
-The **Evaluate** tab runs annotated query sets against the live application indexes and pipeline, compares BM25, dense FAISS, RRF, cross-encoder reranking, conventional dense RAG, and the full pipeline, and displays per-query answers plus aggregate metrics. Export per-query CSV and IEEE-ready LaTeX from the UI. The CLI runner is also available for repeatable offline experiments. The JSONL annotation format, API endpoint, and run instructions are documented in [`docs/evaluation.md`](docs/evaluation.md). Retrieval scores require chunk-level relevance judgments; QA scores require gold answers.
+The **Evaluate** dashboard compares **Full-Context LLM (No Retrieval)**, **Traditional Dense RAG**, and **Hybrid + Rerank + External Memory** across increasing context lengths and conversation turns using Answer Correctness, Context Precision, Context Recall, Faithfulness & Attribution, Input Token Consumption, Response Latency, and Cache Hit Rate (with response/retrieval caching explicitly disabled during evaluation runs for fair comparison). Export per-query CSV and LaTeX tables from the UI, or run `POST /api/evaluation/benchmark-suite` / `POST /api/evaluation/run`.
 
 Run the staged sentence-pruning and deduplication ablation against the local evaluation set and index with:
 

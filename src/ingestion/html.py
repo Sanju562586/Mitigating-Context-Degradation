@@ -36,8 +36,8 @@ class HtmlParser(BaseParser):
         if not content:
             raise ValueError("Cannot parse empty HTML byte stream")
 
-        # Decode content
-        for enc in ("utf-8", "latin-1", "cp1252"):
+        # Decode content (try strict UTF-8 and cp1252 before permissive latin-1 fallback)
+        for enc in ("utf-8", "cp1252", "latin-1"):
             try:
                 html_str = content.decode(enc)
                 break
@@ -85,7 +85,11 @@ class HtmlParser(BaseParser):
             "pre",
             "blockquote",
         ]
+        content_tag_set = set(content_tags)
         for element in root.find_all(content_tags):
+            # Skip nested tags whose ancestor is already extracted (e.g. <p> inside <li> or <table>)
+            if any(parent.name and parent.name.lower() in content_tag_set for parent in element.parents if parent != root):
+                continue
             tag_name = element.name.lower()
             text = element.get_text(separator=" ", strip=True)
             if not text:

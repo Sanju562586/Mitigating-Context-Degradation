@@ -66,8 +66,14 @@ class MetadataStore:
         chunk_ids = self._doc_to_chunks.get(doc_id, [])
         return [self._store[cid] for cid in chunk_ids if cid in self._store]
 
+    def all_records(self) -> list[dict[str, Any]]:
+        """Return a shallow snapshot of all stored chunk records."""
+        return list(self._store.values())
+
     def remove_document(self, doc_id: str) -> None:
         """Delete all chunks belonging to a document."""
+        if doc_id not in self._doc_to_chunks:
+            return
         chunk_ids = self._doc_to_chunks.pop(doc_id, [])
         for cid in chunk_ids:
             self._store.pop(cid, None)

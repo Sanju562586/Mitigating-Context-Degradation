@@ -173,7 +173,11 @@ class GenerationRequest(BaseModel):
     )
     provider: str | None = Field(
         default=None,
-        description="Optional LLM provider override ('offline', 'openai', 'gemini', 'ollama').",
+        description="Optional LLM provider override ('offline', 'openai', 'gemini', 'groq', 'ollama').",
+    )
+    model_name: str | None = Field(
+        default=None,
+        description="Optional provider model override.",
     )
 
 
@@ -211,6 +215,10 @@ class GenerationResponse(BaseModel):
     model_name: str = Field(
         ...,
         description="Identifier of the inference engine/model used for generation.",
+    )
+    input_tokens: int | None = Field(
+        default=None,
+        description="Measured prompt input tokens sent to the LLM.",
     )
 
 
