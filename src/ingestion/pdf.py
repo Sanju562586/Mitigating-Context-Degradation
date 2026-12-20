@@ -85,7 +85,7 @@ class PDFParser(BaseParser):
             for block in blocks:
                 # fitz block format: (x0, y0, x1, y1, text, block_no, block_type)
                 # block_type 0 is text
-                if len(block) >= 5:
+                if len(block) >= 5 and (len(block) < 7 or block[6] == 0):
                     block_text = block[4].strip()
                     if block_text:
                         page_text_parts.append(block_text)

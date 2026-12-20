@@ -99,6 +99,10 @@ class RetrievalRequest(BaseModel):
         le=5.0,
         description="Optional custom multiplier weight for sparse BM25 ranking in RRF.",
     )
+    use_cache: bool = Field(
+        default=True,
+        description="Whether to read/write LRU/TTL query embedding and retrieval caches.",
+    )
 
 
 class RetrievalResponse(BaseModel):
@@ -123,4 +127,8 @@ class RetrievalResponse(BaseModel):
     execution_time_ms: float = Field(
         ...,
         description="Total end-to-end retrieval and fusion execution latency in milliseconds.",
+    )
+    cache_hit: bool = Field(
+        default=False,
+        description="Whether this retrieval result was served from cache.",
     )

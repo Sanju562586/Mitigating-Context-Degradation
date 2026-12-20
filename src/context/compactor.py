@@ -150,21 +150,30 @@ class ContextCompactor:
                 }
             )
 
-        # Stage 3: Lost-in-the-Middle Context Reordering
-        if enable_lost_in_middle_reordering and len(compacted_candidates) > 2:
-            reordered_candidates = self.reorderer.reorder(compacted_candidates)
+        # Stage 3: Token Budget Selection (select highest-ranked chunks that fit BEFORE reordering)
+        _, accepted_items, _ = self.budget_manager.fit_within_budget(
+            evidence_candidates=compacted_candidates,
+            max_budget=effective_budget,
+        )
+
+        # Stage 4: Lost-in-the-Middle U-shaped Reordering on admitted chunks
+        if enable_lost_in_middle_reordering and len(accepted_items) > 2:
+            accepted_items = self.reorderer.reorder(accepted_items)
             was_reordered = True
         else:
-            reordered_candidates = compacted_candidates
             was_reordered = False
 
-        # Stage 4: Token Budget Enforcement & Citation Packaging
-        formatted_context, accepted_items, total_tokens = (
-            self.budget_manager.fit_within_budget(
-                evidence_candidates=reordered_candidates,
-                max_budget=effective_budget,
+        # Assemble final formatted prompt context preserving assigned citation tags
+        formatted_blocks = [
+            self.budget_manager.format_evidence_block(
+                citation_tag=item.get("citation_tag", f"[Doc 1, Chunk {pos}]"),
+                text=item["extracted_text"],
+                metadata=item.get("metadata", {}),
             )
-        )
+            for pos, item in enumerate(accepted_items, start=1)
+        ]
+        formatted_context = "\n\n".join(formatted_blocks)
+        total_tokens = count_tokens(formatted_context) if formatted_blocks else 0
 
         # Build CompactedEvidence objects
         evidence_items: list[CompactedEvidence] = []

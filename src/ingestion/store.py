@@ -48,11 +48,15 @@ class DocumentStore:
         document.id = scoped_id
         document.metadata.document_id = scoped_id
         document.metadata.extra["owner_id"] = owner_id
+        id_map = {chunk.id: f"{scoped_id}_chunk_{idx}" for idx, chunk in enumerate(document.chunks)}
         for idx, chunk in enumerate(document.chunks):
             chunk.id = f"{scoped_id}_chunk_{idx}"
             chunk.document_id = scoped_id
             chunk.metadata["chunk_id"] = chunk.id
             chunk.metadata["owner_id"] = owner_id
+            if chunk.parent_id and chunk.parent_id in id_map:
+                chunk.parent_id = id_map[chunk.parent_id]
+                chunk.metadata["parent_id"] = chunk.parent_id
             chunk.metadata["prev_chunk_id"] = (
                 f"{scoped_id}_chunk_{idx - 1}" if idx else None
             )
@@ -67,31 +71,45 @@ class DocumentStore:
     def get(self, doc_id: str, owner_id: str | None = None) -> Document | None:
         """Retrieve a document by ID."""
         document = self._cache.get(doc_id)
-        if (
-            document
-            and owner_id
-            and document.metadata.extra.get("owner_id") != owner_id
-        ):
-            return None
+        if document and owner_id:
+            doc_owner = document.metadata.extra.get("owner_id") or "default_user"
+            if doc_owner != owner_id:
+                return None
         return document
 
-    def list_all(self, owner_id: str | None = None) -> list[DocumentMetadata]:
+    def list_all(
+        self, owner_id: str | None = None, session_id: str | None = None
+    ) -> list[DocumentMetadata]:
         """Return metadata for all stored documents, ordered by creation time descending."""
-        docs = [
-            d
-            for d in self._cache.values()
-            if owner_id is None or d.metadata.extra.get("owner_id") == owner_id
-        ]
+        docs = []
+        for d in self._cache.values():
+            if owner_id is not None:
+                doc_owner = d.metadata.extra.get("owner_id") or "default_user"
+                if doc_owner != owner_id:
+                    continue
+            if session_id is not None:
+                doc_sess = d.metadata.extra.get("session_id")
+                if doc_sess != session_id:
+                    continue
+            docs.append(d)
         docs.sort(key=lambda d: d.metadata.created_at, reverse=True)
         return [d.metadata for d in docs]
 
-    def list_all_documents(self, owner_id: str | None = None) -> list[Document]:
+    def list_all_documents(
+        self, owner_id: str | None = None, session_id: str | None = None
+    ) -> list[Document]:
         """Return full document objects, ordered by creation time descending."""
-        docs = [
-            d
-            for d in self._cache.values()
-            if owner_id is None or d.metadata.extra.get("owner_id") == owner_id
-        ]
+        docs = []
+        for d in self._cache.values():
+            if owner_id is not None:
+                doc_owner = d.metadata.extra.get("owner_id") or "default_user"
+                if doc_owner != owner_id:
+                    continue
+            if session_id is not None:
+                doc_sess = d.metadata.extra.get("session_id")
+                if doc_sess != session_id:
+                    continue
+            docs.append(d)
         docs.sort(key=lambda d: d.metadata.created_at, reverse=True)
         return docs
 

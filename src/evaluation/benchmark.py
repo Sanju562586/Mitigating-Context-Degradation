@@ -167,8 +167,15 @@ def run_benchmark(
         dense_start = time.perf_counter()
         dn = dense.retrieve(query, top_k=10)
         dense_retrieval_ms = (time.perf_counter() - dense_start) * 1000
-        fused = hybrid.retrieve(query, top_k_fused=20)
-        ce = reranker.rerank(query, fused.candidates, top_n=10)
+        fused = hybrid.retrieve(query, top_k_fused=20, use_cache=False)
+        ce = reranker.rerank(
+            query,
+            fused.candidates[:10],
+            threshold=0.0,
+            top_n=10,
+            blend_with_initial=True,
+            blend_alpha=0.65,
+        )
         ranked = {
             "BM25": [x[0] for x in bm],
             "Dense FAISS": [x[0] for x in dn],

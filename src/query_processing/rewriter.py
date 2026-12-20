@@ -103,13 +103,11 @@ class QueryRewriter:
             return f"What is the policy for {target}?"
 
         # 2. Pronoun reference resolution: "How many days does it allow?"
-        has_pronoun = any(re.search(p, raw_query, re.IGNORECASE) for p in self.PRONOUNS)
-        if has_pronoun and subject:
-            # Replace pronoun with subject
-            resolved = raw_query
-            for p in self.PRONOUNS:
-                resolved = re.sub(p, f"the {subject}", resolved, flags=re.IGNORECASE)
-            return resolved
+        # Perform a single-pass regex replacement so substituted words inside `subject`
+        # are never recursively replaced by later loop iterations.
+        pronoun_pattern = re.compile("|".join(self.PRONOUNS), re.IGNORECASE)
+        if pronoun_pattern.search(raw_query) and subject:
+            return pronoun_pattern.sub(f"the {subject}", raw_query)
 
         return raw_query
 

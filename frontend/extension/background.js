@@ -40,9 +40,8 @@ chrome.contextMenus.onClicked.addListener(async (info, tab) => {
       });
 
       if (response.ok) {
-        chrome.notifications?.create({
+        chrome.notifications?.create?.({
           type: "basic",
-          iconUrl: "icon.png",
           title: "Memory Synced",
           message: "Excerpt successfully saved to LLM External Memory store.",
         });

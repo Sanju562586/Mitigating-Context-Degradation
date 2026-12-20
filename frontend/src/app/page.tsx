@@ -11,11 +11,15 @@ import { Navbar } from "@/components/Navbar";
 import { RetrievedContext } from "@/components/RetrievedContext";
 import { Toast, ToastMessage } from "@/components/Toast";
 import {
+  CacheStatsResponse,
   checkHealth,
   CompactedEvidence,
   deleteDocumentById,
+  fetchCacheStats,
   fetchDocumentById,
   fetchDocuments,
+  getCurrentUserId,
+  setCurrentUserId,
 } from "@/lib/api";
 import { Document, DocumentMetadata, HealthStatus } from "@/types/ingestion";
 
@@ -23,10 +27,12 @@ type MainTab = "ask" | "tools" | "context";
 type ToolsTab = "documents" | "memory" | "evaluate";
 
 export default function IngestionPage() {
+  const [userId, setUserId] = useState<string>("default_user");
   const [activeTab, setActiveTab] = useState<MainTab>("ask");
   const [toolsTab, setToolsTab] = useState<ToolsTab>("documents");
   const [backendHealth, setBackendHealth] = useState<HealthStatus | null>(null);
   const [healthError, setHealthError] = useState(false);
+  const [cacheStats, setCacheStats] = useState<CacheStatsResponse | null>(null);
   const [documents, setDocuments] = useState<DocumentMetadata[]>([]);
   const [selectedDocId, setSelectedDocId] = useState<string | null>(null);
   const [selectedDoc, setSelectedDoc] = useState<Document | null>(null);
@@ -35,6 +41,18 @@ export default function IngestionPage() {
   const [contextQuery, setContextQuery] = useState("");
   const [contextEvidence, setContextEvidence] = useState<CompactedEvidence[]>([]);
   const [toast, setToast] = useState<ToastMessage | null>(null);
+
+  useEffect(() => {
+    setUserId(getCurrentUserId());
+  }, []);
+
+  const refreshCacheStats = useCallback(async () => {
+    try {
+      setCacheStats(await fetchCacheStats());
+    } catch {
+      // Optional telemetry
+    }
+  }, []);
 
   const loadHealthAndDocs = useCallback(async () => {
     try {
@@ -50,13 +68,16 @@ export default function IngestionPage() {
       setIsLoadingDocs(true);
       const docs = await fetchDocuments();
       setDocuments(docs);
-      if (docs.length > 0 && !selectedDocId) setSelectedDocId(docs[0].document_id);
+      setSelectedDocId((prev) =>
+        prev && docs.some((d) => d.document_id === prev) ? prev : (docs[0]?.document_id ?? null)
+      );
     } catch {
-      // The health indicator communicates backend availability.
+      setDocuments([]);
     } finally {
       setIsLoadingDocs(false);
     }
-  }, [selectedDocId]);
+    void refreshCacheStats();
+  }, [refreshCacheStats]);
 
   useEffect(() => {
     void loadHealthAndDocs();
@@ -70,9 +91,10 @@ export default function IngestionPage() {
           setBackendHealth(null);
           setHealthError(true);
         });
+      void refreshCacheStats();
     }, 10000);
     return () => clearInterval(interval);
-  }, [loadHealthAndDocs]);
+  }, [loadHealthAndDocs, refreshCacheStats]);
 
   useEffect(() => {
     if (!selectedDocId) {
@@ -85,7 +107,9 @@ export default function IngestionPage() {
       .then((document) => {
         if (isMounted) setSelectedDoc(document);
       })
-      .catch((error) => console.error(error))
+      .catch(() => {
+        if (isMounted) setSelectedDoc(null);
+      })
       .finally(() => {
         if (isMounted) setIsLoadingSelected(false);
       });
@@ -94,6 +118,21 @@ export default function IngestionPage() {
     };
   }, [selectedDocId]);
 
+  const handleChangeUser = (nextUserId: string) => {
+    setCurrentUserId(nextUserId);
+    setUserId(nextUserId);
+    setSelectedDocId(null);
+    setSelectedDoc(null);
+    setContextEvidence([]);
+    void loadHealthAndDocs();
+    setToast({
+      id: String(Date.now()),
+      title: "Switched user workspace",
+      description: `Isolated workspace active for ${nextUserId}.`,
+      type: "success",
+    });
+  };
+
   const handleIngestSuccess = (document: Document) => {
     setDocuments((current) => [
       document.metadata,
@@ -101,6 +140,7 @@ export default function IngestionPage() {
     ]);
     setSelectedDocId(document.id);
     setSelectedDoc(document);
+    void refreshCacheStats();
     setToast({
       id: String(Date.now()),
       title: "Document uploaded",
@@ -117,6 +157,7 @@ export default function IngestionPage() {
       if (selectedDocId === documentId) {
         setSelectedDocId(remaining[0]?.document_id ?? null);
       }
+      void refreshCacheStats();
     } catch (error) {
       setToast({
         id: String(Date.now()),
@@ -133,7 +174,7 @@ export default function IngestionPage() {
   };
 
   const mainTabs: { id: MainTab; label: string; icon: React.ReactNode }[] = [
-    { id: "ask", label: "Ask", icon: <MessageSquare className="h-4 w-4" /> },
+    { id: "ask", label: "Chat", icon: <MessageSquare className="h-4 w-4" /> },
     { id: "tools", label: "Documents & tools", icon: <FileText className="h-4 w-4" /> },
     { id: "context", label: "Retrieved chunks", icon: <Search className="h-4 w-4" /> },
   ];
@@ -147,7 +188,13 @@ export default function IngestionPage() {
   return (
     <div className="flex min-h-screen flex-col bg-slate-950 font-sans text-slate-100">
       <Toast toast={toast} onDismiss={() => setToast(null)} />
-      <Navbar backendHealth={backendHealth} healthError={healthError} />
+      <Navbar
+        backendHealth={backendHealth}
+        healthError={healthError}
+        userId={userId}
+        onChangeUserId={handleChangeUser}
+        cacheStats={cacheStats}
+      />
 
       <main className="mx-auto w-full max-w-7xl flex-1 space-y-6 px-4 py-6 sm:px-6">
         <nav aria-label="Main navigation" className="flex gap-2 border-b border-slate-800">
@@ -171,11 +218,13 @@ export default function IngestionPage() {
 
         {activeTab === "ask" && (
           <GroundedQA
+            userId={userId}
             documents={documents}
             selectedDocId={selectedDocId}
             onSelectDocId={setSelectedDocId}
             onUploadSuccess={handleIngestSuccess}
             onContext={showContext}
+            onCacheUpdated={() => void refreshCacheStats()}
           />
         )}
 
@@ -217,7 +266,7 @@ export default function IngestionPage() {
                 </div>
               </div>
             )}
-            {toolsTab === "memory" && <CrossSessionMemory />}
+            {toolsTab === "memory" && <CrossSessionMemory userId={userId} />}
             {toolsTab === "evaluate" && (
               <EvaluationWorkbench document={selectedDoc} documentId={selectedDocId} />
             )}

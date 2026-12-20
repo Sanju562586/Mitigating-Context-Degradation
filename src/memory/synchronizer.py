@@ -54,12 +54,17 @@ class CrossSessionMemorySynchronizer:
         session_id: str | None = None,
         user_id: str = "default_user",
         max_tokens: int | None = None,
+        cross_session: bool = False,
+        use_cache: bool = True,
     ) -> MemorySyncContext:
         """Retrieve relevant past memories and synthesize a token-budgeted memory injection block."""
         if not session_id:
-            # Fallback to default session
             session = self.registry.get_or_create_default_session(user_id=user_id)
             session_id = session.session_id
+            effective_user_id = session.user_id
+        else:
+            session = self.registry.get_session(session_id)
+            effective_user_id = session.user_id if session else user_id
 
         perms = self.registry.get_permissions(session_id)
         if not perms.read_enabled:
@@ -74,20 +79,23 @@ class CrossSessionMemorySynchronizer:
 
         budget_limit = max_tokens or perms.max_injected_tokens
 
-        # Retrieve top relevant memories
+        # Strict user isolation; session isolation by default unless cross_session=True
         memories, scores = self.store.search_memories(
             query=query,
-            session_id=None,  # Cross-session retrieval across the shared workspace
+            session_id=None if cross_session else session_id,
+            user_id=effective_user_id,
             top_k=perms.max_injected_memories,
             min_similarity=0.25,
+            use_cache=use_cache,
         )
 
-        # Retrieve relevant session summaries if applicable
         summaries, _ = self.store.search_summaries(
             query=query,
             session_id=session_id,
+            user_id=effective_user_id,
             top_k=1,
             min_similarity=0.25,
+            use_cache=use_cache,
         )
 
         formatted_context, estimated_tokens = self._format_compact_memory_context(
@@ -159,6 +167,8 @@ class CrossSessionMemorySynchronizer:
         answer: str,
         grounding_report: GroundingReport | None = None,
         intent: str | None = None,
+        verified_facts: list[str] | None = None,
+        citations: list[str] | None = None,
         referenced_doc_ids: list[str] | None = None,
         tags: list[str] | None = None,
         user_id: str = "default_user",
@@ -174,23 +184,27 @@ class CrossSessionMemorySynchronizer:
             return None
 
         # Filter strictly verified factual propositions (only entailed claims)
-        verified_facts: list[str] = []
-        citations: list[str] = []
+        resolved_facts: list[str] = list(verified_facts) if verified_facts else []
+        resolved_citations: list[str] = list(citations) if citations else []
         if grounding_report:
-            citations = list(set(grounding_report.verified_citations))
+            for cite in grounding_report.verified_citations:
+                if cite not in resolved_citations:
+                    resolved_citations.append(cite)
             for claim in grounding_report.claims:
                 if claim.status == ClaimStatus.ENTAILED:
-                    verified_facts.append(claim.claim_text.strip())
+                    claim_text = claim.claim_text.strip()
+                    if claim_text not in resolved_facts:
+                        resolved_facts.append(claim_text)
 
-        # If no grounding report provided, extract first factual sentence as baseline fact
+        # If no grounding report or explicit facts provided, extract first factual sentence as baseline fact
         if (
-            not verified_facts
+            not resolved_facts
             and answer
             and not answer.startswith("The available documents do not contain")
         ):
             first_sentence = answer.strip().split(".")[0].strip()
             if len(first_sentence) > 10:
-                verified_facts.append(first_sentence)
+                resolved_facts.append(first_sentence)
 
         memory_id = f"mem_{uuid.uuid4().hex[:12]}"
         now = datetime.datetime.now(datetime.timezone.utc).isoformat()
@@ -198,16 +212,16 @@ class CrossSessionMemorySynchronizer:
         item = EpisodicMemoryItem(
             memory_id=memory_id,
             session_id=session_id,
-            user_id=user_id,
+            user_id=session.user_id,
             turn_index=session.turn_count,
             query=query.strip(),
             intent=intent,
             answer=answer.strip(),
-            verified_facts=verified_facts,
+            verified_facts=resolved_facts,
             referenced_doc_ids=referenced_doc_ids or session.active_document_ids,
-            citations=citations,
+            citations=resolved_citations,
             timestamp=now,
-            importance_score=1.2 if verified_facts else 1.0,
+            importance_score=1.2 if resolved_facts else 1.0,
             tags=tags or ["qa_interaction"],
             metadata={},
         )
@@ -234,15 +248,24 @@ class CrossSessionMemorySynchronizer:
     # =========================================================================
 
     def capture_web_context(
-        self, request: WebContextCaptureRequest
+        self, request: WebContextCaptureRequest, user_id: str = "default_user"
     ) -> EpisodicMemoryItem:
         """Capture highlighted text and page metadata sent from Browser Extension or Web Client."""
         session_id = request.session_id
+        effective_user_id = user_id
+        turn_index = 0
         if not session_id:
             session = self.registry.get_or_create_default_session(
-                user_id="default_user"
+                user_id=user_id
             )
             session_id = session.session_id
+            effective_user_id = session.user_id
+            turn_index = session.turn_count
+        else:
+            existing = self.registry.get_session(session_id)
+            if existing:
+                effective_user_id = existing.user_id
+                turn_index = existing.turn_count
 
         now = datetime.datetime.now(datetime.timezone.utc).isoformat()
         memory_id = f"web_{uuid.uuid4().hex[:12]}"
@@ -257,8 +280,8 @@ class CrossSessionMemorySynchronizer:
         item = EpisodicMemoryItem(
             memory_id=memory_id,
             session_id=session_id,
-            user_id="default_user",
-            turn_index=0,
+            user_id=effective_user_id,
+            turn_index=turn_index,
             query=query,
             intent="WEB_CONTEXT",
             answer=answer,

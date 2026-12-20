@@ -30,7 +30,7 @@ import {
   updateSessionPermissions,
 } from "@/lib/api";
 
-export function CrossSessionMemory() {
+export function CrossSessionMemory({ userId }: { userId?: string }) {
   const [sessions, setSessions] = useState<Session[]>([]);
   const [selectedSessionId, setSelectedSessionId] = useState<string | null>(null);
   const [sessionDetails, setSessionDetails] = useState<{
@@ -63,19 +63,24 @@ export function CrossSessionMemory() {
       setIsLoading(true);
       const sessList = await fetchSessions();
       setSessions(sessList);
-      if (sessList.length > 0 && !selectedSessionId) {
-        setSelectedSessionId(sessList[0].session_id);
-      }
+      setSelectedSessionId((prev) =>
+        prev && sessList.some((s) => s.session_id === prev)
+          ? prev
+          : (sessList[0]?.session_id ?? null)
+      );
     } catch (err) {
       console.error("Failed to load sessions:", err);
     } finally {
       setIsLoading(false);
     }
-  }, [selectedSessionId]);
+  }, []);
 
   useEffect(() => {
-    loadSessions();
-  }, [loadSessions]);
+    setSelectedSessionId(null);
+    setSessionDetails(null);
+    setSearchResults(null);
+    void loadSessions();
+  }, [userId, loadSessions]);
 
   // Load Session Details
   const loadDetails = useCallback(async (sessionId: string) => {

@@ -7,6 +7,7 @@ import re
 import time
 from collections.abc import Iterator
 
+from src.chunking.tokenizer import count_tokens
 from src.context.models import CompactedEvidence, OptimizedContext
 from src.generation.engine import (
     BaseInferenceEngine,
@@ -67,6 +68,7 @@ class GroundedGenerator:
         temperature: float = 0.0,
         max_tokens: int = 1024,
         provider: str | None = None,
+        model_name: str | None = None,
         memory_context: str | None = None,
     ) -> GenerationResponse:
         """Execute synchronous grounded generation with pre- and post-generation guardrails."""
@@ -88,6 +90,11 @@ class GroundedGenerator:
             abstention_text = sufficiency.abstention_message or (
                 f"The available documents do not contain sufficient evidence to verify {sufficiency.topic}."
             )
+            resolved_engine = (
+                EngineFactory.create_engine(provider, model_name=model_name)
+                if (provider or model_name)
+                else self.engine
+            )
             empty_report = GroundingReport(
                 faithfulness_score=1.0,
                 hallucination_detected=False,
@@ -108,7 +115,8 @@ class GroundedGenerator:
                 grounding_report=empty_report,
                 citations=[],
                 latency_ms=latency_ms,
-                model_name=self.engine.model_name,
+                model_name=resolved_engine.model_name,
+                input_tokens=0,
             )
 
         # Step 2: Grounded Prompt Synthesis
@@ -121,7 +129,11 @@ class GroundedGenerator:
         )
 
         # Step 3: LLM Inference
-        engine = EngineFactory.create_engine(provider) if provider else self.engine
+        engine = (
+            EngineFactory.create_engine(provider, model_name=model_name)
+            if (provider or model_name)
+            else self.engine
+        )
         raw_answer = engine.generate(
             prompt=prompt,
             system_prompt=self.prompt_synthesizer.system_prompt,
@@ -150,6 +162,7 @@ class GroundedGenerator:
             citations=citations,
             latency_ms=latency_ms,
             model_name=engine.model_name,
+            input_tokens=count_tokens(self.prompt_synthesizer.system_prompt) + count_tokens(prompt),
         )
 
     def generate_request(self, payload: GenerationRequest) -> GenerationResponse:
@@ -164,6 +177,7 @@ class GroundedGenerator:
             temperature=payload.temperature,
             max_tokens=payload.max_tokens,
             provider=payload.provider,
+            model_name=payload.model_name,
         )
 
     def generate_stream(
@@ -177,6 +191,7 @@ class GroundedGenerator:
         temperature: float = 0.0,
         max_tokens: int = 1024,
         provider: str | None = None,
+        model_name: str | None = None,
         memory_context: str | None = None,
     ) -> Iterator[str]:
         """Stream real-time tokens and guardrail telemetry via Server-Sent Events (SSE)."""
@@ -211,7 +226,11 @@ class GroundedGenerator:
         )
 
         # 3. Token Streaming
-        engine = EngineFactory.create_engine(provider) if provider else self.engine
+        engine = (
+            EngineFactory.create_engine(provider, model_name=model_name)
+            if (provider or model_name)
+            else self.engine
+        )
         accumulated_chunks: list[str] = []
 
         yield f"event: start\ndata: {json.dumps({'model': engine.model_name})}\n\n"
@@ -246,12 +265,17 @@ class GroundedGenerator:
         query: str,
         document_text: str | None = None,
         provider: str | None = None,
+        model_name: str | None = None,
     ) -> NaiveGenerationResponse:
         """Generate response from a naive baseline LLM provided with the entire document and query directly,
         without chunking, hybrid retrieval, cross-encoder reranking, context compaction, or NLI guardrails.
         """
         start_time = time.perf_counter()
-        engine = EngineFactory.create_engine(provider) if provider else self.engine
+        engine = (
+            EngineFactory.create_engine(provider, model_name=model_name)
+            if (provider or model_name)
+            else self.engine
+        )
 
         doc_context = (document_text or "").strip()
         # Cap naive monolithic baseline text to safe LLM context budget (~75k tokens) to prevent API 400 overflows

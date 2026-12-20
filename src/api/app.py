@@ -46,7 +46,7 @@ def create_app() -> FastAPI:
         "http://localhost:8000",
         "http://127.0.0.1:8000",
     ]
-    origin_regex = re.compile(r"^https?://.*$")
+    origin_regex = re.compile(r"^chrome-extension://[a-z]+$")
 
     def get_cors_headers(request: Request) -> dict[str, str]:
         origin = request.headers.get("origin")
@@ -57,11 +57,7 @@ def create_app() -> FastAPI:
                 "Access-Control-Allow-Methods": "*",
                 "Access-Control-Allow-Headers": "*",
             }
-        return {
-            "Access-Control-Allow-Origin": "*",
-            "Access-Control-Allow-Methods": "*",
-            "Access-Control-Allow-Headers": "*",
-        }
+        return {}
 
     # Starlette ServerErrorMiddleware strips CORS headers on unhandled exceptions.
     # We register explicit exception handlers that always attach CORS headers.
@@ -100,7 +96,7 @@ def create_app() -> FastAPI:
     app.add_middleware(
         CORSMiddleware,
         allow_origins=allowed_origins,
-        allow_origin_regex=r"^https?://.*$",
+        allow_origin_regex=r"^chrome-extension://[a-z]+$",
         allow_credentials=True,
         allow_methods=["*"],
         allow_headers=["*"],

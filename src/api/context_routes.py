@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from fastapi import APIRouter, status
+from fastapi import APIRouter, Header, status
 from pydantic import BaseModel, Field
 
 from src.context.compactor import default_context_compactor
@@ -86,13 +86,19 @@ def compact_context(payload: CompactionRequest) -> OptimizedContext:
     status_code=status.HTTP_200_OK,
     summary="End-to-End: Hybrid Retrieval (M3) -> Deep Reranking (M4) -> Context Compaction (M5)",
 )
-def run_full_context_pipeline(payload: FullContextPipelineRequest) -> OptimizedContext:
+def run_full_context_pipeline(
+    payload: FullContextPipelineRequest,
+    x_user_id: str | None = Header(default=None, alias="X-User-Id"),
+) -> OptimizedContext:
     """Execute end-to-end pipeline: retrieve, rerank, and compact prompt context in one call."""
     # 1. Module 3: Hybrid Retrieval
+    filters = dict(payload.filters or {})
+    if x_user_id and x_user_id.strip():
+        filters["owner_id"] = x_user_id.strip()
     retrieval_res = default_hybrid_retriever.retrieve(
         query=payload.query,
         conversation_history=payload.conversation_history,
-        filters=payload.filters,
+        filters=filters or None,
         top_k_fused=payload.top_k_fused,
     )
 

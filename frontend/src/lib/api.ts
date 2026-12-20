@@ -2,8 +2,32 @@ import { Document, DocumentMetadata, HealthStatus, IngestApiResponse } from "@/t
 
 const API_BASE_URL = process.env.NEXT_PUBLIC_API_URL || "http://127.0.0.1:8000";
 
+let currentUserId = "default_user";
+
+export function getCurrentUserId(): string {
+  if (typeof window !== "undefined") {
+    const stored = window.localStorage.getItem("rag_user_id");
+    if (stored && stored.trim()) {
+      currentUserId = stored.trim();
+    }
+  }
+  return currentUserId;
+}
+
+export function setCurrentUserId(userId: string): void {
+  const clean = userId.trim() || "default_user";
+  currentUserId = clean;
+  if (typeof window !== "undefined") {
+    window.localStorage.setItem("rag_user_id", clean);
+  }
+}
+
 async function apiFetch(input: RequestInfo | URL, init: RequestInit = {}): Promise<Response> {
-  return fetch(input, init);
+  const headers = new Headers(init.headers);
+  if (!headers.has("X-User-Id")) {
+    headers.set("X-User-Id", getCurrentUserId());
+  }
+  return fetch(input, { ...init, headers });
 }
 
 export interface EvaluationCase {
@@ -17,37 +41,66 @@ export interface EvaluationCase {
 
 export interface EvaluationSummary {
   method: string;
+  is_primary_comparison?: boolean;
   queries: number;
   recall_at_10: number | null;
   mrr_at_10: number | null;
   ndcg_at_10: number | null;
+  context_precision?: number | null;
+  context_recall?: number | null;
+  answer_correctness?: number | null;
   qa_em: number | null;
   qa_f1: number | null;
+  faithfulness_score?: number | null;
+  attribution_score?: number | null;
   citation_precision: number | null;
   citation_recall: number | null;
   median_end_to_end_latency_ms: number | null;
   p95_end_to_end_latency_ms: number | null;
   mean_input_tokens: number | null;
-  [key: string]: string | number | null;
+  cache_hit_rate?: number | null;
+  [key: string]: string | number | boolean | null | undefined;
 }
 
 export interface EvaluationQueryResult {
   query_id: string;
   query: string;
+  turn_index?: number;
+  context_length_tokens?: number;
   method: string;
   retrieved_chunk_ids: string[];
   recall_at_10: number | null;
   mrr_at_10: number | null;
   ndcg_at_10: number | null;
+  context_precision?: number | null;
+  context_recall?: number | null;
+  answer_correctness?: number | null;
   qa_em: number | null;
   qa_f1: number | null;
+  faithfulness_score?: number | null;
+  attribution_score?: number | null;
   citation_precision: number | null;
   citation_recall: number | null;
   answer: string | null;
   latency_ms: number | null;
   input_tokens: number | null;
+  cache_hit_rate?: number | null;
   answer_abstained: boolean | null;
-  [key: string]: string | number | boolean | string[] | null;
+  [key: string]: string | number | boolean | string[] | null | undefined;
+}
+
+export interface EvaluationTurnPoint {
+  query_id: string;
+  turn_index: number;
+  context_length_tokens: number;
+  method: string;
+  answer_correctness: number | null;
+  context_precision: number | null;
+  context_recall: number | null;
+  faithfulness_score: number | null;
+  attribution_score: number | null;
+  input_tokens: number | null;
+  latency_ms: number | null;
 }
 
 export interface EvaluationPairedComparison {
@@ -62,10 +115,50 @@ export interface EvaluationPairedComparison {
   [key: string]: string | number;
 }
 
+export interface CacheBucketStats {
+  entries: number;
+  max_size: number;
+  hits: number;
+  misses: number;
+  hit_rate: number;
+  invalidations: number;
+  ttl_seconds: number;
+}
+
+export interface CacheStatsResponse {
+  retrieval_cache: CacheBucketStats & { semantic_hits: number; semantic_entries: number };
+  embedding_cache: CacheBucketStats;
+  combined: {
+    hits: number;
+    misses: number;
+    hit_rate: number;
+    invalidations: number;
+    index_revision: number;
+  };
+}
+
+export interface LLMProviderOption {
+  id: string;
+  label: string;
+  configured: boolean;
+  default_model: string;
+  models: string[];
+}
+
 export interface EvaluationResponse {
   summaries: EvaluationSummary[];
+  primary_comparison?: EvaluationSummary[];
+  by_turn?: EvaluationTurnPoint[];
   per_query: EvaluationQueryResult[];
   paired_comparisons: EvaluationPairedComparison[];
+  cache_telemetry?: {
+    caching_disabled_during_eval: boolean;
+    probe_hit_rate: number;
+    probe_hits?: number;
+    probe_misses?: number;
+    invalidation_verified: boolean;
+    live_cache?: CacheStatsResponse;
+  };
   resources: { index_size_mb: number; process_rss_mb: number | null; process_peak_rss_mb: number | null; peak_gpu_memory_mb: number | null };
   notes: Record<string, string>;
 }
@@ -73,8 +166,11 @@ export interface EvaluationResponse {
 export async function runApplicationEvaluation(payload: {
   cases: EvaluationCase[];
   provider?: string;
+  model_name?: string;
   generate_answers: boolean;
   context_budgets: number[];
+  max_token_budget?: number;
+  disable_cache?: boolean;
 }): Promise<EvaluationResponse> {
   const response = await apiFetch(`${API_BASE_URL}/api/evaluation/run`, {
     method: "POST",
@@ -88,6 +184,24 @@ export async function runApplicationEvaluation(payload: {
   return response.json();
 }
 
+export async function runBenchmarkSuite(payload: {
+  provider?: string;
+  model_name?: string;
+  max_token_budget?: number;
+  disable_cache?: boolean;
+}): Promise<EvaluationResponse> {
+  const response = await apiFetch(`${API_BASE_URL}/api/evaluation/benchmark-suite`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  if (!response.ok) {
+    const body = await response.json().catch(() => ({ detail: response.statusText }));
+    throw new Error(body.detail || "Benchmark suite run failed");
+  }
+  return response.json();
+}
+
 export async function checkHealth(): Promise<HealthStatus> {
   const res = await apiFetch(`${API_BASE_URL}/api/health`, { cache: "no-store" });
   if (!res.ok) {
@@ -96,9 +210,15 @@ export async function checkHealth(): Promise<HealthStatus> {
   return res.json();
 }
 
-export async function uploadDocumentFile(file: File): Promise<IngestApiResponse> {
+export async function uploadDocumentFile(
+  file: File,
+  sessionId?: string
+): Promise<IngestApiResponse> {
   const formData = new FormData();
   formData.append("file", file);
+  if (sessionId) {
+    formData.append("session_id", sessionId);
+  }
 
   const res = await apiFetch(`${API_BASE_URL}/api/ingest/upload`, {
     method: "POST",
@@ -116,12 +236,13 @@ export async function uploadDocumentFile(file: File): Promise<IngestApiResponse>
 export async function ingestRawText(
   title: string,
   content: string,
-  format: "txt" | "md" | "html"
+  format: "txt" | "md" | "html",
+  sessionId?: string
 ): Promise<IngestApiResponse> {
   const res = await apiFetch(`${API_BASE_URL}/api/ingest/text`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ title, content, format }),
+    body: JSON.stringify({ title, content, format, session_id: sessionId || undefined }),
   });
 
   if (!res.ok) {
@@ -132,8 +253,11 @@ export async function ingestRawText(
   return res.json();
 }
 
-export async function fetchDocuments(): Promise<DocumentMetadata[]> {
-  const res = await apiFetch(`${API_BASE_URL}/api/ingest/documents`, { cache: "no-store" });
+export async function fetchDocuments(sessionId?: string): Promise<DocumentMetadata[]> {
+  const url = sessionId
+    ? `${API_BASE_URL}/api/ingest/documents?session_id=${encodeURIComponent(sessionId)}`
+    : `${API_BASE_URL}/api/ingest/documents`;
+  const res = await apiFetch(url, { cache: "no-store" });
   if (!res.ok) {
     throw new Error("Failed to fetch documents list");
   }
@@ -141,7 +265,7 @@ export async function fetchDocuments(): Promise<DocumentMetadata[]> {
 }
 
 export async function fetchDocumentById(docId: string): Promise<Document> {
-  const res = await apiFetch(`${API_BASE_URL}/api/ingest/documents/${docId}`, { cache: "no-store" });
+  const res = await apiFetch(`${API_BASE_URL}/api/ingest/documents/${encodeURIComponent(docId)}`, { cache: "no-store" });
   if (!res.ok) {
     throw new Error(`Failed to fetch document ${docId}`);
   }
@@ -149,7 +273,7 @@ export async function fetchDocumentById(docId: string): Promise<Document> {
 }
 
 export async function deleteDocumentById(docId: string): Promise<void> {
-  const res = await apiFetch(`${API_BASE_URL}/api/ingest/documents/${docId}`, {
+  const res = await apiFetch(`${API_BASE_URL}/api/ingest/documents/${encodeURIComponent(docId)}`, {
     method: "DELETE",
   });
   if (!res.ok) {
@@ -371,24 +495,33 @@ export async function streamQuestionComparison(
 
       if (!eventDataStr) continue;
 
+      let parsed: Record<string, unknown>;
       try {
-        const parsed = JSON.parse(eventDataStr);
-        if (eventType === "stage") callbacks?.onStage?.(parsed.stage, parsed.message);
-        else if (eventType === "provider") callbacks?.onProvider?.(parsed.model, parsed.provider);
-        else if (eventType === "sufficiency") callbacks?.onSufficiency?.(parsed);
-        else if (eventType === "abstention") callbacks?.onAbstention?.(parsed);
-        else if (eventType === "token") callbacks?.onToken?.(parsed.token);
-        else if (eventType === "grounding") callbacks?.onGrounding?.(parsed);
-        else if (eventType === "naive") callbacks?.onNaive?.(parsed);
-        else if (eventType === "context") callbacks?.onContext?.(parsed);
-        else if (eventType === "done") callbacks?.onDone?.(parsed);
-        else if (eventType === "error") {
-          const errMsg = parsed.error || "Streaming error";
-          callbacks?.onError?.(errMsg);
-          throw new Error(errMsg);
-        }
+        parsed = JSON.parse(eventDataStr);
       } catch {
         // Skip unparseable malformed frames
+        continue;
+      }
+
+      if (eventType === "stage") callbacks?.onStage?.(String(parsed.stage ?? ""), String(parsed.message ?? ""));
+      else if (eventType === "provider") callbacks?.onProvider?.(String(parsed.model ?? ""), String(parsed.provider ?? ""));
+      else if (eventType === "sufficiency") callbacks?.onSufficiency?.(parsed as unknown as SufficiencyAssessment);
+      else if (eventType === "abstention") callbacks?.onAbstention?.(parsed as unknown as { answer: string; reason?: string });
+      else if (eventType === "token") callbacks?.onToken?.(String(parsed.token ?? ""));
+      else if (eventType === "grounding") callbacks?.onGrounding?.(parsed as unknown as GroundingReport);
+      else if (eventType === "naive") callbacks?.onNaive?.(parsed as unknown as NaiveGenerationResponse);
+      else if (eventType === "context") callbacks?.onContext?.(parsed as unknown as CompactedEvidence[]);
+      else if (eventType === "done") callbacks?.onDone?.(parsed as unknown as {
+        model: string;
+        provider: string;
+        citations: string[];
+        latency_ms: number;
+        metrics_comparison: Record<string, string | number | null>;
+      });
+      else if (eventType === "error") {
+        const errMsg = String(parsed.error || "Streaming error");
+        callbacks?.onError?.(errMsg);
+        throw new Error(errMsg);
       }
     }
   }
@@ -517,7 +650,7 @@ export async function createSession(title: string, activeDocumentIds: string[] =
 }
 
 export async function fetchSessionDetails(sessionId: string): Promise<SessionDetailsResponse> {
-  const res = await apiFetch(`${API_BASE_URL}/api/memory/sessions/${sessionId}`, { cache: "no-store" });
+  const res = await apiFetch(`${API_BASE_URL}/api/memory/sessions/${encodeURIComponent(sessionId)}`, { cache: "no-store" });
   if (!res.ok) throw new Error(`Failed to fetch session ${sessionId}`);
   return res.json();
 }
@@ -526,7 +659,7 @@ export async function updateSessionPermissions(
   sessionId: string,
   permissions: MemoryPermissions
 ): Promise<MemoryPermissions> {
-  const res = await apiFetch(`${API_BASE_URL}/api/memory/sessions/${sessionId}/permissions`, {
+  const res = await apiFetch(`${API_BASE_URL}/api/memory/sessions/${encodeURIComponent(sessionId)}/permissions`, {
     method: "PUT",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(permissions),
@@ -536,7 +669,7 @@ export async function updateSessionPermissions(
 }
 
 export async function clearSessionMemory(sessionId: string): Promise<void> {
-  const res = await apiFetch(`${API_BASE_URL}/api/memory/sessions/${sessionId}/clear`, {
+  const res = await apiFetch(`${API_BASE_URL}/api/memory/sessions/${encodeURIComponent(sessionId)}/clear`, {
     method: "POST",
   });
   if (!res.ok) throw new Error("Failed to clear session memory");
@@ -568,7 +701,62 @@ export async function captureWebContent(payload: {
 }
 
 export async function exportSessionMemoryMarkdown(sessionId: string): Promise<string> {
-  const res = await apiFetch(`${API_BASE_URL}/api/memory/sessions/${sessionId}/export?format=markdown`);
+  const res = await apiFetch(`${API_BASE_URL}/api/memory/sessions/${encodeURIComponent(sessionId)}/export?format=markdown`);
   if (!res.ok) throw new Error("Failed to export memory");
   return res.text();
+}
+
+export async function fetchProviders(): Promise<LLMProviderOption[]> {
+  const res = await apiFetch(`${API_BASE_URL}/api/generate/providers`, { cache: "no-store" });
+  if (!res.ok) throw new Error("Failed to fetch LLM providers");
+  return res.json();
+}
+
+export async function fetchCacheStats(): Promise<CacheStatsResponse> {
+  const res = await apiFetch(`${API_BASE_URL}/api/retrieval/cache/stats`, { cache: "no-store" });
+  if (!res.ok) throw new Error("Failed to fetch cache statistics");
+  return res.json();
+}
+
+export async function clearRetrievalCache(): Promise<{ status: string; cache: CacheStatsResponse }> {
+  const res = await apiFetch(`${API_BASE_URL}/api/retrieval/cache/clear`, { method: "POST" });
+  if (!res.ok) throw new Error("Failed to clear cache");
+  return res.json();
+}
+
+export interface ChatTurnResponse {
+  session_id: string;
+  grounded: GroundedAnswerResponse;
+  evidence_items: CompactedEvidence[];
+  injected_memories: EpisodicMemoryItem[];
+  memory_tokens: number;
+  chunk_tokens: number;
+  query_tokens: number;
+  total_context_tokens: number;
+  token_budget: number;
+  cache_hit: boolean;
+  naive_comparison?: NaiveGenerationResponse | null;
+}
+
+export async function sendChatTurn(payload: {
+  query: string;
+  session_id?: string;
+  conversation_history?: { role: string; content: string }[];
+  filters?: Record<string, string>;
+  provider?: string;
+  model_name?: string;
+  max_token_budget?: number;
+  use_cache?: boolean;
+  compare_with_full_context?: boolean;
+}): Promise<ChatTurnResponse> {
+  const res = await apiFetch(`${API_BASE_URL}/api/generate/chat`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  if (!res.ok) {
+    const errorData = await res.json().catch(() => ({ detail: res.statusText }));
+    throw new Error(errorData.detail || "Chat request failed");
+  }
+  return res.json();
 }
